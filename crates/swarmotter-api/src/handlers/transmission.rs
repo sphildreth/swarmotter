@@ -308,7 +308,7 @@ async fn session_get(state: &SharedState, cfg: &Config, request: &RpcRequest) ->
             )),
             "rpc_version" => json!(17),
             "rpc_version_minimum" => json!(1),
-            "rpc_version_semver" => json!("6.0.0"),
+            "rpc_version_semver" => json!("5.3.0"),
             "session_id" => json!(state.transmission.session_id()),
             "download_dir" => json!(default_download_dir),
             "download_dir_free_space" => json!(stats.free_space.unwrap_or(0)),
@@ -1420,8 +1420,28 @@ fn json_response(status: StatusCode, value: Value) -> Response {
 
 fn value_arg<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a Value> {
     let object = args.as_object()?;
-    keys.iter()
-        .find_map(|key| object.get(*key).or_else(|| object.get(&normalize_key(key))))
+    keys.iter().find_map(|key| {
+        object
+            .get(*key)
+            .or_else(|| object.get(&normalize_key(key)))
+            .or_else(|| object.get(&camel_key(key)))
+    })
+}
+
+fn camel_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    let mut upper = false;
+    for c in key.chars() {
+        if c == '-' || c == '_' {
+            upper = true;
+        } else if upper {
+            out.extend(c.to_uppercase());
+            upper = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn string_arg(args: &Value, keys: &[&str]) -> Option<String> {
@@ -1590,6 +1610,24 @@ fn renamed_path(old_path: &str, new_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camel_case_mutation_arguments_are_recognized() {
+        let args = json!({
+            "downloadLimit": 123,
+            "downloadLimited": true,
+            "trackerAdd": ["https://tracker.example/announce"],
+        });
+        assert_eq!(
+            value_arg(&args, &["download_limit"]).and_then(Value::as_u64),
+            Some(123)
+        );
+        assert_eq!(
+            value_arg(&args, &["download_limited"]).and_then(Value::as_bool),
+            Some(true)
+        );
+        assert!(value_arg(&args, &["tracker_add"]).is_some());
+    }
 
     #[test]
     fn normalize_supports_transmission_key_styles() {

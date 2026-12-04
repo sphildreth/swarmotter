@@ -193,6 +193,19 @@ origin-form targets and exact Host authorities. One logical timeout spans
 redirects and the decoded body, while decoded tracker bodies and exact webseed
 ranges have independent hard caps.
 
+`swarmotter-core::net::dns` sends hostname queries over the same contained UDP
+sockets, with a contained TCP fallback for truncated responses. The binder
+selects explicit `network.dns_servers`, non-loopback `resolv.conf` servers, or
+systemd-resolved link DNS and fails closed when none can be used. The OS
+resolver is limited to a current network namespace or explicit `mode =
+"disabled"`. Source-only configurations pin the source address's owning device.
+A bounded policy cache avoids per-connection/message probe subprocesses while
+the live gate remains authoritative (ADR-0091). Inbound seeding enforces a
+128 KiB block cap and a listener session ceiling independent of `max_peers`;
+the uTP stream adapter applies bounded, lossless backpressure (ADR-0092).
+Trash apply is serialized with writers and keeps a failed entry rather than
+deleting the only payload copy (ADR-0093).
+
 Only the bounded redirect set is followed, every hop reconnects through the
 binder, HTTPS downgrade is rejected, and webseed Range survives redirects.
 Tracker announce/scrape require a final 2xx; webseed requires an exact 206 and

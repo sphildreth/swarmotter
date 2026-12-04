@@ -89,11 +89,66 @@ export function buildTorrentQueryParams(state) {
   if (state.state) query.set("state", state.state);
   if (state.health) query.set("health", state.health);
   if (state.performance) query.set("performance", state.performance);
+  if (state.name) query.set("name", state.name);
+  for (const key of ["min_size","max_size","min_progress","max_progress","min_ratio","max_ratio","min_peers","max_peers","min_down_rate","min_up_rate"]) {
+    if (state[key] !== undefined && state[key] !== null) query.set(key, String(state[key]));
+  }
   if (state.sort) query.set("sort", state.sort);
   if (state.dir) query.set("dir", state.dir);
   if (state.page) query.set("page", String(state.page));
   if (state.per_page !== undefined && state.per_page !== null) query.set("per_page", String(state.per_page));
   return query.toString();
+}
+
+
+// Column-header filters are server-backed. Tabulator still applies its local
+// display filter to the current page, but the query parameters below filter
+// the full library before pagination.
+const HEADER_FILTER_NUMERIC_RANGES = {
+  total_length: ["min_size", "max_size"],
+  progress_percent: ["min_progress", "max_progress"],
+  ratio: ["min_ratio", "max_ratio"],
+  active_peers: ["min_peers", "max_peers"],
+};
+
+function applyNumericHeaderRange(target, value, minKey, maxKey) {
+  const parsed = parseNumericFilter(value);
+  if (!parsed) return;
+  if (parsed.operator === "<" || parsed.operator === "<=") {
+    target[maxKey] = parsed.value;
+  } else {
+    target[minKey] = parsed.value;
+    if (parsed.operator === "=") target[maxKey] = parsed.value;
+  }
+}
+
+export function syncTorrentQueryFromHeaderFilters() {
+  if (!state.torrentTable || tableWrites) return;
+  const filters = state.torrentTable.getHeaderFilters?.() || [];
+  const valueFor = field => filters.find(filter => filter.field === field)?.value;
+  const next = { ...state.torrentQueryState };
+  for (const key of ["name","min_size","max_size","min_progress","max_progress","min_ratio","max_ratio","min_peers","max_peers","min_down_rate","min_up_rate"]) {
+    delete next[key];
+  }
+  const name = valueFor("name");
+  if (name) next.name = String(name).trim();
+  const stateValue = valueFor("state");
+  if (stateValue) next.state = String(stateValue);
+  const healthValue = valueFor("health_label");
+  if (healthValue) next.health = String(healthValue);
+  for (const field of ["rate_down","rate_up"]) {
+    const parsed = parseNumericFilter(valueFor(field));
+    if (parsed) next[field === "rate_down" ? "min_down_rate" : "min_up_rate"] = parsed.value;
+  }
+  for (const [field, [minKey, maxKey]] of Object.entries(HEADER_FILTER_NUMERIC_RANGES)) {
+    applyNumericHeaderRange(next, valueFor(field), minKey, maxKey);
+  }
+  const before = buildTorrentQueryParams(state.torrentQueryState);
+  const after = buildTorrentQueryParams(next);
+  if (before === after) return;
+  next.page = 1;
+  state.torrentQueryState = next;
+  scheduleTorrentRefresh();
 }
 
 let refreshGeneration = 0;
@@ -295,7 +350,10 @@ export function ensureTorrentTable() {
     if (event.target.closest("button, input, label, select")) return;
     inspectTorrent(row.getData());
   });
-  state.torrentTable.on("dataFiltered", updateTorrentTableViewState);
+  state.torrentTable.on("dataFiltered", () => {
+    updateTorrentTableViewState();
+    syncTorrentQueryFromHeaderFilters();
+  });
   state.torrentTable.on("dataSorted", (sorters) => {
     handleTorrentTableSort(sorters);
     updateTorrentTableViewState();
@@ -580,6 +638,7 @@ export async function clearTorrentFilters() {
   state.torrentQueryState.dir = "asc";
   if (state.torrentTable) {
     await state.torrentTableReady;
+    state.torrentTable.clearHeaderFilter?.();
     state.torrentTable.clearFilter(true);
   }
   scheduleTorrentRefresh();

@@ -11,6 +11,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+from pathlib import PurePosixPath
 
 helper = runpy.run_path(str(Path(__file__).resolve().parents[1] / "deploy/verify-state-backup.py"))
 verify = helper["verify"]
@@ -107,6 +108,7 @@ class StateBackupTest(unittest.TestCase):
                               "completion_aliases", "decisions"):
                     db.execute(f"CREATE TABLE {table}(value TEXT)")
                 db.execute("INSERT INTO completions VALUES ('before')")
+                db.execute("PRAGMA user_version=2")
             state.chmod(0o640)
             with tarfile.open(archive, "w:gz") as tar:
                 for path in (state, rss):
@@ -230,6 +232,7 @@ SQL
                 for table in ("feed_state", "listings", "listing_identities",
                               "completions", "completion_aliases", "decisions"):
                     db.execute(f"CREATE TABLE {table}(x INTEGER)")
+                db.execute("PRAGMA user_version=2")
                 db.commit()
             finally:
                 db.close()
@@ -249,6 +252,33 @@ SQL
             verify(archive, "/srv/state/library")
             self.assertFalse(verify_rss_history(archive, rss_history_path("/srv/state/library")))
 
+    def test_missing_or_unknown_schema_version_is_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            state = root / "state"
+            state.mkdir()
+            archive = root / "backup.tar.gz"
+            for version in (0, 99):
+                db_path = state / f"state-{version}.json"
+                with closing(sqlite3.connect(db_path)) as db, db:
+                    db.execute("CREATE TABLE torrent_records(info_hash TEXT, torrent_json BLOB)")
+                    db.execute(
+                        "CREATE TABLE queue_state(singleton INTEGER PRIMARY KEY, queue_json BLOB)"
+                    )
+                    db.execute("INSERT INTO queue_state VALUES(1, '{}')")
+                    db.execute(f"PRAGMA user_version={version}")
+                with tarfile.open(archive, "w:gz") as tar:
+                    tar.add(db_path, arcname=str(PurePosixPath(str(db_path).lstrip("/"))))
+                with self.assertRaisesRegex(ValueError, "schema version"):
+                    verify(archive, str(db_path))
+            rss = root / "rss.sqlite"
+            with closing(sqlite3.connect(rss)) as db, db:
+                db.execute("PRAGMA user_version=0")
+            with tarfile.open(archive, "w:gz") as tar:
+                tar.add(rss, arcname=str(PurePosixPath(str(rss).lstrip("/"))))
+            with self.assertRaisesRegex(ValueError, "RSS history schema version"):
+                verify_rss_history(archive, rss)
+
     def test_wal_and_corruption(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
@@ -261,13 +291,14 @@ SQL
                 db.execute("CREATE TABLE torrent_records(info_hash TEXT, torrent_json BLOB)")
                 db.execute("CREATE TABLE queue_state(singleton INTEGER PRIMARY KEY, queue_json BLOB)")
                 db.execute("INSERT INTO queue_state VALUES(1, '{}')")
+                db.execute("PRAGMA user_version=2")
                 db.commit()
                 with tarfile.open(archive, "w:gz") as tar:
                     tar.add(state, arcname="srv/state")
                 verify(archive, "/srv/state/state.json")
                 with tarfile.open(archive, "w:gz") as tar:
                     tar.add(state / "state.json", arcname="srv/state/state.json")
-                with self.assertRaises(sqlite3.DatabaseError):
+                with self.assertRaises((ValueError, sqlite3.DatabaseError)):
                     verify(archive, "/srv/state/state.json")
             finally:
                 db.close()

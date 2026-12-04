@@ -124,6 +124,20 @@ impl DaemonRuntime {
         }
     }
 
+    /// Remove a just-queued removal event after a failed library transaction
+    /// rolled the torrent back into the live registry. Without this, a later
+    /// successful save could apply removal evidence to a torrent that still
+    /// exists. Completion evidence is intentionally retained because it is true
+    /// for any torrent that was already complete.
+    pub(super) async fn discard_pending_rss_removal(&self, key: &TorrentKey) {
+        let canonical = key.to_locator();
+        let mut pending = self.rss_pending_events.lock().await;
+        pending.retain(|event| {
+            !(event.kind == crate::rss_store::PendingEventKind::Removed
+                && event.canonical_key == canonical)
+        });
+    }
+
     pub(super) fn rss_removal_events(torrent: &Torrent) -> Vec<PendingLibraryEvent> {
         let completed = torrent.date_completed.is_some()
             || matches!(

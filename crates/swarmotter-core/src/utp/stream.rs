@@ -9,11 +9,12 @@
 //! network containment layer (the connection owns a binder-provided contained
 //! UDP socket); no socket is created directly here.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
@@ -21,7 +22,13 @@ use tokio::sync::mpsc;
 use crate::error::{CoreError, Result};
 use crate::net::NetworkBinder;
 
-use super::UtpConnection;
+use super::{UtpConnection, SEND_BUFFER_CAP};
+
+/// Maximum bytes accepted into the producer queue before `poll_write` returns
+/// `Pending`. The connection's own send buffer is separately bounded; the
+/// queue bound prevents an unbounded memory buffer when the driver cannot make
+/// progress and gives the peer-wire writer real backpressure.
+const MAX_PENDING_WRITE_BYTES: usize = SEND_BUFFER_CAP;
 
 /// A duplex byte stream backed by a uTP connection over a contained UDP socket.
 /// Implements `AsyncRead` + `AsyncWrite` so it can be used with
@@ -30,7 +37,7 @@ pub struct UtpStream {
     /// In-order bytes delivered by the driver task.
     read_rx: mpsc::Receiver<Vec<u8>>,
     /// Pending bytes to send to the driver task.
-    write_tx: mpsc::UnboundedSender<WriteCmd>,
+    write_queue: Arc<Mutex<WriteQueue>>,
     /// Buffered bytes from the current read chunk not yet consumed.
     read_buf: Vec<u8>,
     read_pos: usize,
@@ -42,9 +49,45 @@ pub struct UtpStream {
     shutdown_started: bool,
 }
 
-enum WriteCmd {
-    Bytes(Vec<u8>),
-    Close,
+#[derive(Default)]
+struct WriteQueue {
+    chunks: VecDeque<Vec<u8>>,
+    bytes: usize,
+    active: bool,
+    closed: bool,
+    driver_gone: bool,
+    writer_waker: Option<Waker>,
+    flush_waker: Option<Waker>,
+}
+
+impl WriteQueue {
+    fn wake_front(&mut self) {
+        if let Some(waker) = self.writer_waker.take() {
+            waker.wake();
+        }
+        if self.chunks.is_empty() {
+            if let Some(waker) = self.flush_waker.take() {
+                waker.wake();
+            }
+        }
+    }
+
+    fn wake_all(&mut self) {
+        self.driver_gone = true;
+        if let Some(waker) = self.writer_waker.take() {
+            waker.wake();
+        }
+        if let Some(waker) = self.flush_waker.take() {
+            waker.wake();
+        }
+    }
+}
+
+fn lock_queue(queue: &Mutex<WriteQueue>) -> MutexGuard<'_, WriteQueue> {
+    match queue.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
 }
 
 impl UtpStream {
@@ -56,65 +99,102 @@ impl UtpStream {
     }
 
     /// Wrap an already-established connection with a background driver task.
-    pub fn spawn(mut conn: UtpConnection) -> Self {
+    pub fn spawn(conn: UtpConnection) -> Self {
         let (read_tx, read_rx) = mpsc::channel::<Vec<u8>>(64);
-        // Unbounded write channel: backpressure is enforced by the
-        // connection's bounded send buffer (SEND_BUFFER_CAP), not by the
-        // channel, so poll_write never blocks on channel capacity.
-        let (write_tx, mut write_rx) = mpsc::unbounded_channel::<WriteCmd>();
+        let write_queue = Arc::new(Mutex::new(WriteQueue::default()));
+        let driver_queue = write_queue.clone();
         let driver_task = tokio::spawn(async move {
-            use std::time::Duration;
-            loop {
-                // Drain any pending write commands into the connection buffer.
-                while let Ok(cmd) = write_rx.try_recv() {
-                    match cmd {
-                        WriteCmd::Bytes(b) => {
-                            // The send buffer is bounded; write() is async-safe
-                            // here because we own the connection.
-                            let mut off = 0usize;
-                            while off < b.len() {
-                                match conn.write(&b[off..]).await {
-                                    Ok(0) => break,
-                                    Ok(n) => off += n,
-                                    Err(_) => break,
-                                }
-                            }
-                        }
-                        WriteCmd::Close => conn.close(),
-                    }
-                }
-                // Drive the connection (bounded wait for inbound datagrams).
-                let alive = match conn.drive(Duration::from_millis(10)).await {
-                    Ok(a) => a,
-                    Err(_) => return,
-                };
-                // Pump any delivered bytes to the read channel.
-                let mut tmp = vec![0u8; 16 * 1024];
-                loop {
-                    match conn.read(&mut tmp).await {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if read_tx.send(tmp[..n].to_vec()).await.is_err() {
-                                return;
-                            }
-                        }
-                        Err(_) => return,
-                    }
-                }
-                if !alive {
-                    // Signal EOF to the reader (drop the sender closes the rx).
-                    return;
-                }
-            }
+            let _ = drive_stream(conn, read_tx, driver_queue.clone()).await;
+            lock_queue(&driver_queue).wake_all();
         });
         Self {
             read_rx,
-            write_tx,
+            write_queue,
             read_buf: Vec::new(),
             read_pos: 0,
             read_eof: false,
             driver_task: Some(driver_task),
             shutdown_started: false,
+        }
+    }
+}
+
+/// Drive the connection and move queued producer bytes into its bounded send
+/// buffer. The partial chunk is retained when `UtpConnection::write` reports
+/// `Ok(0)` (send buffer full); it is never dropped. The driver wakes the
+/// producer when the queue falls below its bound or becomes empty.
+async fn drive_stream(
+    mut conn: UtpConnection,
+    read_tx: mpsc::Sender<Vec<u8>>,
+    queue: Arc<Mutex<WriteQueue>>,
+) -> Result<()> {
+    use std::time::Duration;
+
+    let mut current: Option<(Vec<u8>, usize)> = None;
+    let mut close_sent = false;
+    loop {
+        // Drain queued chunks into the connection until its send buffer stalls.
+        loop {
+            if current.is_none() {
+                let mut state = lock_queue(&queue);
+                if let Some(chunk) = state.chunks.pop_front() {
+                    state.bytes = state.bytes.saturating_sub(chunk.len());
+                    state.active = true;
+                    current = Some((chunk, 0));
+                } else {
+                    break;
+                }
+            }
+            let Some((chunk, offset)) = current.as_mut() else {
+                break;
+            };
+            match conn.write(&chunk[*offset..]).await {
+                Ok(0) => break,
+                Ok(written) => {
+                    *offset += written;
+                    if *offset == chunk.len() {
+                        current = None;
+                        lock_queue(&queue).active = false;
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        {
+            let mut state = lock_queue(&queue);
+            if !state.active && state.chunks.is_empty() && state.bytes < MAX_PENDING_WRITE_BYTES {
+                state.wake_front();
+            } else if state.bytes < MAX_PENDING_WRITE_BYTES {
+                if let Some(waker) = state.writer_waker.take() {
+                    waker.wake();
+                }
+            }
+            if state.closed && current.is_none() && state.chunks.is_empty() && !close_sent {
+                close_sent = true;
+                conn.close();
+            }
+        }
+
+        // Drive the connection (bounded wait for inbound datagrams / ACKs).
+        let alive = conn.drive(Duration::from_millis(10)).await?;
+
+        // Pump any delivered bytes to the read channel.
+        let mut tmp = vec![0u8; 16 * 1024];
+        loop {
+            match conn.read(&mut tmp).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if read_tx.send(tmp[..n].to_vec()).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if !alive {
+            // Signal EOF to the reader (drop the sender closes the rx).
+            return Ok(());
         }
     }
 }
@@ -175,7 +255,7 @@ impl AsyncRead for UtpStream {
 impl AsyncWrite for UtpStream {
     fn poll_write(
         self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         if buf.is_empty() {
@@ -187,27 +267,45 @@ impl AsyncWrite for UtpStream {
                 "uTP stream is shutting down",
             )));
         }
-        // The channel has ample capacity (64); try_send is synchronous and
-        // reports backpressure via WouldBlock when full, which the runtime
-        // will retry. A dedicated waker is not needed because the driver task
-        // drains the channel continuously.
-        match self.write_tx.send(WriteCmd::Bytes(buf.to_vec())) {
-            Ok(()) => Poll::Ready(Ok(buf.len())),
-            Err(_) => Poll::Ready(Err(io::Error::new(
+        let mut state = lock_queue(&self.write_queue);
+        if state.closed || state.driver_gone {
+            return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "uTP driver closed",
-            ))),
+            )));
         }
+        // Accept at least one chunk even if it is larger than the bound; the
+        // bound must never deadlock a caller that has already committed bytes.
+        if !state.chunks.is_empty()
+            && state.bytes.saturating_add(buf.len()) > MAX_PENDING_WRITE_BYTES
+        {
+            state.writer_waker = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        state.bytes = state.bytes.saturating_add(buf.len());
+        state.chunks.push_back(buf.to_vec());
+        Poll::Ready(Ok(buf.len()))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut state = lock_queue(&self.write_queue);
+        if state.driver_gone {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "uTP driver closed",
+            )));
+        }
+        if state.chunks.is_empty() && !state.active {
+            return Poll::Ready(Ok(()));
+        }
+        state.flush_waker = Some(cx.waker().clone());
+        Poll::Pending
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.shutdown_started {
             self.shutdown_started = true;
-            let _ = self.write_tx.send(WriteCmd::Close);
+            lock_queue(&self.write_queue).closed = true;
         }
 
         let Some(driver_task) = self.driver_task.as_mut() else {

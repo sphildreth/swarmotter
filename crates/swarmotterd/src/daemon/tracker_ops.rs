@@ -4,7 +4,8 @@
 
 use super::*;
 use swarmotter_core::models::tracker::{
-    redact_tracker_url, TrackerInfo, TrackerSampleStatus, TrackerStatus, WebseedInfo,
+    redact_tracker_url, redact_tracker_urls_in_text, TrackerInfo, TrackerSampleStatus,
+    TrackerStatus, WebseedInfo,
 };
 
 const DIAGNOSTICS_MAX_BYTES: usize = 512 * 1024;
@@ -206,7 +207,10 @@ impl DaemonRuntime {
                 tracker.policy_source,
             ));
             if let Some(error) = tracker.last_error.as_deref() {
-                text.push_str(&format!("    last_error: {error}\n"));
+                text.push_str(&format!(
+                    "    last_error: {}\n",
+                    redact_tracker_urls_in_text(error)
+                ));
             }
             for error in tracker.recent_errors.iter().take(8) {
                 text.push_str(&format!(
@@ -230,7 +234,10 @@ impl DaemonRuntime {
                 option_u64(webseed.latency_ms),
             ));
             if let Some(error) = webseed.last_error.as_deref() {
-                text.push_str(&format!("    last_error: {error}\n"));
+                text.push_str(&format!(
+                    "    last_error: {}\n",
+                    redact_tracker_urls_in_text(error)
+                ));
             }
             for error in webseed.recent_errors.iter().take(8) {
                 text.push_str(&format!("    recent_error: {}", redact_tracker_url(error)));

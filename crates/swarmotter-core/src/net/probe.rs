@@ -43,6 +43,13 @@ pub trait InterfaceProbe {
     fn dns_constrained(&self, config: &NetworkConfig) -> bool;
     /// Whether a given network namespace is available.
     fn namespace_available(&self, ns: &str) -> bool;
+    /// Best-effort lookup of the interface owning a configured source address.
+    /// Source-only containment uses this to pin egress to the source's device
+    /// instead of trusting the destination route. The default preserves simple
+    /// test probes; production OS probes override it.
+    fn interface_for_source(&self, _addr: IpAddr) -> Option<String> {
+        None
+    }
 }
 
 /// OS-backed probe for interface status and addresses.
@@ -89,6 +96,13 @@ impl InterfaceProbe for OsInterfaceProbe {
 
     fn namespace_available(&self, ns: &str) -> bool {
         namespace_is_current(ns)
+    }
+
+    fn interface_for_source(&self, addr: IpAddr) -> Option<String> {
+        self.list()
+            .into_iter()
+            .find(|interface| interface.addresses.contains(&addr))
+            .map(|interface| interface.name)
     }
 }
 

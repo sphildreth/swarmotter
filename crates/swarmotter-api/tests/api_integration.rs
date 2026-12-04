@@ -605,6 +605,11 @@ async fn torrent_query_filters_sorts_paginates_counts_and_groups() {
         .iter()
         .any(|group| group["key"] == "linux" && group["count"] == 2));
 
+    let (status, value) = get_json(&app, "/api/v1/torrents/query?name=alpha").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["data"]["filtered"], 1);
+    assert_eq!(value["data"]["rows"][0]["name"], "alpha-linux");
+
     let (status, value) = get_json(&app, "/api/v1/torrents/query?state=paused&sort=name").await;
     assert_eq!(status, StatusCode::OK);
     let data = &value["data"];
@@ -2472,9 +2477,15 @@ async fn qbittorrent_api_reuses_api_token_and_sid_cookie_auth() {
     assert_eq!(body, "Fails.");
 
     let cookie = qb_login(app.clone(), "test-token").await;
-    let (status, body) = qb_get(app, "/api/v2/app/version", None, Some(&cookie)).await;
+    let (status, body) = qb_get(app.clone(), "/api/v2/app/version", None, Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.starts_with('v'));
+
+    let (status, _, _) =
+        qb_post_form(app.clone(), "/api/v2/auth/logout", "", None, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = qb_get(app, "/api/v2/app/version", None, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -2763,7 +2774,7 @@ async fn transmission_rpc_reuses_api_token_for_basic_auth() {
     let (status, body) = transmission_rpc(app, &session, payload, Some(auth)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["jsonrpc"], "2.0");
-    assert_eq!(body["result"]["rpc_version_semver"], "6.0.0");
+    assert_eq!(body["result"]["rpc_version_semver"], "5.3.0");
     assert_eq!(body["result"]["session_id"], session);
 }
 
@@ -3591,6 +3602,44 @@ async fn transmission_metainfo_base64_accepts_exact_decoded_limit_and_rejects_on
     let (status, list) = get_json(&app, "/api/v1/torrents").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(list["data"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn settings_redacts_rss_feed_query_credentials() {
+    let mut cfg = Config::default();
+    cfg.network.mode = NetworkContainmentMode::Disabled;
+    cfg.rss
+        .subscriptions
+        .push(swarmotter_core::rss::RssSubscription {
+            id: "private".into(),
+            name: "Private feed".into(),
+            url: "https://feeds.example/rss?token=secret-value".into(),
+            enabled: true,
+            poll_interval_seconds: 900,
+            profile: None,
+            start_behavior: Default::default(),
+            import_mode: Default::default(),
+            rules: Default::default(),
+            labels: Vec::new(),
+        });
+    let state = fake_daemon::fake_state_with_config(cfg);
+    let app = swarmotter_api::app_router(state);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/settings")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    assert!(!text.contains("secret-value"), "{text}");
+    assert!(text.contains("***"), "{text}");
 }
 
 #[tokio::test]

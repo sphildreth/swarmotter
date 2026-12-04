@@ -411,6 +411,16 @@ pub(super) async fn endgame_peer_session(
                     }
                     write_half.flush().await.ok();
                 } else {
+                    // A corrupt final piece must release this piece's duplicate
+                    // slots; otherwise every session stays at the duplicate cap
+                    // until the next endgame round.
+                    release_endgame_session_requests(
+                        &outstanding,
+                        piece_index as u32,
+                        &session_outstanding,
+                    )
+                    .await;
+                    outstanding.lock().await.clear_piece(piece_index as u32);
                     record_peer_hash_failure(&state, peer_addr).await;
                 }
             } else {

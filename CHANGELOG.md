@@ -7,6 +7,48 @@ This file records notable project changes. It follows the
 All notable changes are recorded by capability and acceptance criteria, not by
 date or duration estimates.
 
+## [Unreleased]
+
+### Added
+
+- Contained DNS resolution for torrent hostnames through binder-provided UDP
+  and TCP sockets, with `network.dns_servers` overrides and link-DNS discovery.
+- `api.trusted_hosts` for unauthenticated LAN/reverse-proxy Host names; loopback
+  and IP-literal Hosts remain accepted.
+- Independent inbound listener session ceiling and a 128 KiB seeder block cap.
+
+### Changed
+
+- Source-only containment now pins `SO_BINDTODEVICE` to the source address's
+  owning interface; undiscoverable source devices fail closed.
+- Containment policy evaluation is cached for a bounded interval so peer
+  messages do not spawn interface/route/DNS probe subprocesses per operation.
+- qBittorrent compatibility sessions are random, expiring, revocable, and bound
+  to the authentication generation that issued them.
+- Archived state verification checks SQLite schema versions and required
+  tables before a backup is accepted.
+- Reset is serialized with add/move/remove and preserves the master traffic
+  switch.
+- Native extractor rejections use the standard API error envelope; OpenAPI and
+  Transmission argument/semver compatibility were corrected.
+- Web UI column filters now query the full server-side library, and Settings
+  saves no longer overwrite concurrently edited RSS/trash configuration.
+- Release tags run the same supply-chain, JS, and deployment gates as CI and
+  must match the workspace version; the release tarball includes the CLI guide.
+
+### Fixed
+
+- Trash rollback no longer deletes the only remaining payload copy when a move
+  or persistence rollback fails; trash metadata is fsynced and staging is
+  retained for recovery.
+- Slow uTP peers apply backpressure without truncating queued peer-wire bytes;
+  duplicate ACKs no longer inflate the congestion window.
+- Endgame hash-mismatch failures release duplicate request slots; tracker peer
+  provenance respects its retention cap.
+- Tracker diagnostics and logs redact embedded credentials; RSS settings no
+  longer expose feed query tokens and preserve them across full saves.
+- Backup verification rejects missing/unknown schema versions.
+
 ## [3.3.0] - [2026-11-24]
 
 ### Added

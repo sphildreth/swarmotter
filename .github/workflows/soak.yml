@@ -1,0 +1,23 @@
+name: Scale and soak
+
+on:
+  schedule:
+    - cron: "37 5 * * 6"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scale:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Scheduler scale regression
+        run: cargo test --locked -p swarmotterd ignored_thousand_mixed_state_torrents_keep_scheduler_bounds -- --ignored
+      - name: API scale harness
+        run: cargo test --locked -p swarmotter-api --test scale_harness -- --ignored
+      - name: Large-metadata persistence profile
+        run: cargo test --locked -p swarmotterd --lib persistence_large_metadata_profile -- --ignored --test-threads=1

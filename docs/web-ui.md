@@ -21,6 +21,13 @@ browser-local storage. A trusted-LAN deployment may set `require_auth = false`;
 the UI then uses the same-origin API without a token prompt. Every client that
 can reach an unauthenticated listener can control SwarmOtter. Browser requests
 must remain same-origin, and reverse proxies must preserve the public `Host`.
+When authentication is disabled, a DNS name used to open the UI must be listed
+in `api.trusted_hosts`; loopback names and IP literals are accepted without
+configuration.
+
+The header includes **Pause all** / **Resume all**. The master switch stops
+every downloader, metadata fetch, seeder, DHT lookup, and inbound listener,
+survives restart, and does not change per-torrent pause reasons.
 
 ## Workspaces
 

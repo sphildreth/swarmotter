@@ -12,24 +12,33 @@
 //! integration).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::RwLock;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::time::timeout;
 
 use swarmotter_core::error::{CoreError, Result};
-use swarmotter_core::models::network::{NetworkContainmentMode, NetworkContainmentStatus};
+use swarmotter_core::models::network::{
+    NetworkContainmentMode, NetworkContainmentStatus, NetworkHealth,
+};
+use swarmotter_core::net::config::parse_dns_server;
 use swarmotter_core::net::{
-    self, ContainedUdpSocket, InterfaceProbe, NetworkBinder, NetworkConfig, PeerListener,
+    self, dns, ContainedUdpSocket, InterfaceProbe, NetworkBinder, NetworkConfig, PeerListener,
 };
 
 use crate::containment_gate::ContainmentGate;
 use crate::daemon::HealthReport;
 
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The binder's policy result is cached briefly so peer-message and connection
+/// hot paths do not shell out to `ip`/`resolvectl` for every operation. The
+/// live containment gate is always checked first and the periodic health
+/// monitor remains the authoritative transition source; this cache only bounds
+/// repeated probe work within one stable interval.
+const HEALTH_CACHE_TTL: Duration = Duration::from_millis(500);
 
 /// A real `NetworkBinder` that binds torrent sockets to the configured
 /// source address and fails closed in strict mode.
@@ -45,6 +54,10 @@ pub struct ContainedBinder {
     /// failures. A failure sends a report that blocks the gate and exposes
     /// `socket_bind_failed`.
     health_report_tx: Option<tokio::sync::mpsc::UnboundedSender<HealthReport>>,
+    /// Short-lived full policy evaluation cache. See [`HEALTH_CACHE_TTL`].
+    health_cache: Mutex<Option<(Instant, NetworkHealth)>>,
+    /// Short-lived cache of discovered contained DNS servers.
+    dns_servers_cache: Mutex<Option<(Instant, Vec<SocketAddr>)>>,
 }
 
 impl ContainedBinder {
@@ -54,6 +67,8 @@ impl ContainedBinder {
             probe,
             gate: None,
             health_report_tx: None,
+            health_cache: Mutex::new(None),
+            dns_servers_cache: Mutex::new(None),
         }
     }
 
@@ -108,6 +123,138 @@ impl ContainedBinder {
             .map_err(|_| CoreError::Internal("network binder config lock poisoned".into()))
     }
 
+    fn cached_health(&self, config: &NetworkConfig) -> NetworkHealth {
+        let mut cache = match self.health_cache.lock() {
+            Ok(cache) => cache,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some((captured, health)) = cache.as_ref() {
+            if captured.elapsed() < HEALTH_CACHE_TTL {
+                return health.clone();
+            }
+        }
+        let health = net::evaluate(config, self.probe.as_ref());
+        *cache = Some((Instant::now(), health.clone()));
+        health
+    }
+
+    /// Return the contained DNS servers used for torrent hostname queries.
+    /// An explicit `network.dns_servers` list wins; otherwise link DNS is
+    /// discovered from `/etc/resolv.conf` and, for loopback resolvers,
+    /// `resolvectl dns <iface>`. A namespace-only configuration returns an
+    /// empty list because the system resolver is already namespaced.
+    async fn resolve_dns_servers(&self, config: &NetworkConfig) -> Result<Vec<SocketAddr>> {
+        {
+            let cache = match self.dns_servers_cache.lock() {
+                Ok(cache) => cache,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some((captured, servers)) = cache.as_ref() {
+                if captured.elapsed() < HEALTH_CACHE_TTL {
+                    return Ok(servers.clone());
+                }
+            }
+        }
+        let servers = self.discover_dns_servers(config).await?;
+        if let Ok(mut cache) = self.dns_servers_cache.lock() {
+            *cache = Some((Instant::now(), servers.clone()));
+        }
+        Ok(servers)
+    }
+
+    async fn discover_dns_servers(&self, config: &NetworkConfig) -> Result<Vec<SocketAddr>> {
+        if !config.dns_servers.is_empty() {
+            let mut servers = Vec::with_capacity(config.dns_servers.len());
+            for value in &config.dns_servers {
+                servers.push(parse_dns_server(value)?);
+            }
+            return Ok(servers);
+        }
+        if config.required_network_namespace.is_some() {
+            return Ok(Vec::new());
+        }
+        let Some(interface) = self.egress_interface(config, None)? else {
+            return Err(CoreError::NetworkBlocked(
+                "torrent data plane blocked: no interface is available for contained DNS".into(),
+            ));
+        };
+        let mut servers = tokio::task::spawn_blocking(resolv_conf_dns_servers)
+            .await
+            .map_err(|error| CoreError::Storage(format!("read resolver config task: {error}")))?;
+        if servers.is_empty() {
+            let iface = interface.clone();
+            let output = tokio::task::spawn_blocking(move || {
+                std::process::Command::new("resolvectl")
+                    .args(["dns", &iface])
+                    .output()
+            })
+            .await
+            .map_err(|error| CoreError::Storage(format!("resolvectl task: {error}")))?;
+            if let Ok(output) = output {
+                if output.status.success() {
+                    servers = parse_resolvectl_dns(&String::from_utf8_lossy(&output.stdout));
+                }
+            }
+        }
+        if servers.is_empty() {
+            return Err(CoreError::NetworkBlocked(format!(
+                "torrent data plane blocked: no constrained DNS server is available on {interface}; set network.dns_servers"
+            )));
+        }
+        Ok(servers)
+    }
+
+    fn invalidate_probe_cache(&self) {
+        if let Ok(mut cache) = self.health_cache.lock() {
+            *cache = None;
+        }
+        if let Ok(mut cache) = self.dns_servers_cache.lock() {
+            *cache = None;
+        }
+    }
+
+    /// Resolve the device that must carry traffic to `addr`. An explicit
+    /// `required_interface` wins. For source-only configurations the source
+    /// address's owning interface is resolved and pinned with
+    /// `SO_BINDTODEVICE`; a source address whose device cannot be determined is
+    /// blocked rather than left to destination-route fallback.
+    fn egress_interface(
+        &self,
+        config: &NetworkConfig,
+        addr: Option<SocketAddr>,
+    ) -> Result<Option<String>> {
+        if let Some(interface) = config.required_interface.as_deref() {
+            return Ok(Some(interface.to_string()));
+        }
+        let source = match addr {
+            Some(addr) => source_for_addr(config, addr),
+            None => config
+                .required_source_ipv6
+                .as_deref()
+                .filter(|_| config.required_source_ipv4.is_none())
+                .and_then(|source| source.parse::<IpAddr>().ok())
+                .or_else(|| {
+                    config
+                        .required_source_ipv4
+                        .as_deref()
+                        .and_then(|source| source.parse::<IpAddr>().ok())
+                }),
+        };
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        match self.probe.interface_for_source(source) {
+            Some(interface) => Ok(Some(interface)),
+            None => {
+                let detail = format!(
+                    "torrent data plane blocked: source address {source} is not assigned to a discoverable interface"
+                );
+                self.report_bind_failure(detail.clone());
+                Err(CoreError::NetworkBlocked(detail))
+            }
+        }
+    }
+
     async fn guard(&self) -> Result<()> {
         // The live gate is the authoritative check; if it is blocked, deny
         // immediately without touching sockets. See ADR-0051.
@@ -129,7 +276,7 @@ impl ContainedBinder {
             self.report_health_status(NetworkContainmentStatus::BlockedFailClosed, detail);
             return Err(CoreError::NetworkBlocked(detail.into()));
         }
-        let health = net::evaluate(&cfg, self.probe.as_ref());
+        let health = self.cached_health(&cfg);
         if cfg.fail_closed && !health.traffic_allowed {
             return Err(CoreError::NetworkBlocked(format!(
                 "torrent data plane blocked: {}",
@@ -147,6 +294,7 @@ impl ContainedBinder {
         if let Ok(mut cfg) = self.config.write() {
             *cfg = config;
         }
+        self.invalidate_probe_cache();
     }
 
     /// Bind a contained peer listener. Ordinary operational listeners report
@@ -160,7 +308,6 @@ impl ContainedBinder {
     ) -> Result<Box<dyn PeerListener>> {
         self.guard().await?;
         let cfg = self.config_snapshot()?;
-        let iface = cfg.required_interface.as_deref();
         let v4_addr = cfg
             .required_source_ipv4
             .as_deref()
@@ -186,7 +333,9 @@ impl ContainedBinder {
         {
             None
         } else {
-            match create_tcp_listener(SocketAddr::new(v4_addr, port), iface) {
+            let v4_socket = SocketAddr::new(v4_addr, port);
+            let v4_iface = self.egress_interface(&cfg, Some(v4_socket))?;
+            match create_tcp_listener(v4_socket, v4_iface.as_deref()) {
                 Ok(listener) => Some(listener),
                 Err(error) => {
                     if report_bind_failure {
@@ -201,7 +350,9 @@ impl ContainedBinder {
         let v6 = if cfg.allow_ipv6
             && (has_interface || namespace_only || cfg.required_source_ipv6.is_some())
         {
-            match create_tcp_listener(SocketAddr::new(v6_addr, port), iface) {
+            let v6_socket = SocketAddr::new(v6_addr, port);
+            let v6_iface = self.egress_interface(&cfg, Some(v6_socket))?;
+            match create_tcp_listener(v6_socket, v6_iface.as_deref()) {
                 Ok(listener) => Some(listener),
                 Err(error) => {
                     if report_bind_failure {
@@ -238,7 +389,8 @@ impl NetworkBinder for ContainedBinder {
             return Err(error);
         }
         let socket = tokio::net::TcpSocket::new_v4_or_v6_for(addr)?;
-        if let Err(error) = bind_socket_to_interface(&socket, cfg.required_interface.as_deref()) {
+        let interface = self.egress_interface(&cfg, Some(addr))?;
+        if let Err(error) = bind_socket_to_interface(&socket, interface.as_deref()) {
             self.report_bind_failure(format!(
                 "bind outbound peer socket for {addr} to configured interface: {error}"
             ));
@@ -267,17 +419,42 @@ impl NetworkBinder for ContainedBinder {
         if let Ok(ip) = host.parse() {
             return Ok(SocketAddr::new(ip, port));
         }
-        let cfg = self.config_snapshot()?;
-        if cfg.mode == NetworkContainmentMode::Strict
-            && cfg.fail_closed
-            && cfg.required_network_namespace.is_none()
-            && !self.probe.dns_constrained(&cfg)
-        {
-            return Err(CoreError::NetworkBlocked(
-                "torrent data plane blocked: hostname resolution requires DNS constrained to the configured network path or a current network namespace".into(),
-            ));
+        if host.eq_ignore_ascii_case("localhost") {
+            return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
         }
-        let addrs: Vec<SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs(&(host, port))?
+        let cfg = self.config_snapshot()?;
+        let addrs: Vec<SocketAddr> = if cfg.mode == NetworkContainmentMode::Disabled
+            || cfg.required_network_namespace.is_some()
+        {
+            let host_owned = host.to_string();
+            tokio::task::spawn_blocking(move || {
+                std::net::ToSocketAddrs::to_socket_addrs(&(host_owned.as_str(), port))
+                    .map(|iter| iter.collect::<Vec<_>>())
+            })
+            .await
+            .map_err(|error| CoreError::Storage(format!("system DNS task: {error}")))?
+            .map_err(CoreError::from)?
+        } else {
+            let servers = self.resolve_dns_servers(&cfg).await?;
+            let addresses =
+                dns::resolve_addresses(self, host, &servers)
+                    .await
+                    .map_err(|error| {
+                        if cfg.fail_closed {
+                            CoreError::NetworkBlocked(format!(
+                            "torrent data plane blocked: DNS resolution for {host} failed: {error}"
+                        ))
+                        } else {
+                            error
+                        }
+                    })?;
+            addresses
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect()
+        };
+        let addrs: Vec<SocketAddr> = addrs
+            .into_iter()
             .filter(|addr| cfg.allow_ipv6 || addr.is_ipv4())
             .collect();
         select_resolved_addr(&cfg, host, &addrs)
@@ -306,7 +483,8 @@ impl NetworkBinder for ContainedBinder {
             }
         }
         let bind = udp_bind_addr(&cfg, remote);
-        let socket = match create_udp_socket(bind, cfg.required_interface.as_deref()) {
+        let interface = self.egress_interface(&cfg, remote)?;
+        let socket = match create_udp_socket(bind, interface.as_deref()) {
             Ok(socket) => socket,
             Err(error) => {
                 self.report_bind_failure(format!("bind UDP socket on {bind}: {error}"));
@@ -339,7 +517,8 @@ impl NetworkBinder for ContainedBinder {
         }
         let mut bind = udp_bind_addr(&cfg, remote);
         bind.set_port(local_port);
-        let socket = match create_udp_socket(bind, cfg.required_interface.as_deref()) {
+        let interface = self.egress_interface(&cfg, remote)?;
+        let socket = match create_udp_socket(bind, interface.as_deref()) {
             Ok(socket) => socket,
             Err(error) => {
                 self.report_bind_failure(format!("bind UDP socket on {bind}: {error}"));
@@ -373,7 +552,16 @@ impl NetworkBinder for ContainedBinder {
         if cfg.mode == NetworkContainmentMode::Disabled {
             return true;
         }
-        net::evaluate(&cfg, self.probe.as_ref()).traffic_allowed
+        if cfg.mode == NetworkContainmentMode::Strict
+            && cfg.fail_closed
+            && cfg.required_interface.is_none()
+            && cfg.required_source_ipv4.is_none()
+            && cfg.required_source_ipv6.is_none()
+            && cfg.required_network_namespace.is_none()
+        {
+            return false;
+        }
+        self.cached_health(&cfg).traffic_allowed
     }
 }
 
@@ -500,6 +688,38 @@ impl TcpSocketExt for tokio::net::TcpSocket {
         };
         Ok(socket)
     }
+}
+
+fn resolv_conf_dns_servers() -> Vec<SocketAddr> {
+    let Ok(contents) = std::fs::read_to_string("/etc/resolv.conf") else {
+        return Vec::new();
+    };
+    contents
+        .lines()
+        .filter_map(|line| {
+            let line = line.split_once('#').map(|(head, _)| head).unwrap_or(line);
+            let mut parts = line.split_whitespace();
+            match (parts.next(), parts.next()) {
+                (Some("nameserver"), Some(value)) => value
+                    .parse::<IpAddr>()
+                    .ok()
+                    .filter(|ip| !ip.is_loopback())
+                    .map(|ip| SocketAddr::new(ip, 53)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+fn parse_resolvectl_dns(output: &str) -> Vec<SocketAddr> {
+    output
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .flat_map(|(_, servers)| servers.split_whitespace())
+        .filter_map(|value| value.parse::<IpAddr>().ok())
+        .filter(|ip| !ip.is_loopback())
+        .map(|ip| SocketAddr::new(ip, 53))
+        .collect()
 }
 
 fn source_for_addr(cfg: &NetworkConfig, addr: SocketAddr) -> Option<IpAddr> {
@@ -692,6 +912,12 @@ mod tests {
         fn namespace_available(&self, _ns: &str) -> bool {
             self.namespace_ok
         }
+
+        fn interface_for_source(&self, _addr: IpAddr) -> Option<String> {
+            // Fake probes model a source assigned to a real device so tests
+            // reach the setsockopt/source-bind error paths they exercise.
+            Some("lo".into())
+        }
     }
 
     #[tokio::test]
@@ -763,6 +989,7 @@ mod tests {
             required_source_ipv4: Some("127.0.0.1".into()),
             fail_closed: true,
             validate_dns: false,
+            dns_servers: vec!["127.0.0.1:9".into()],
             ..Default::default()
         };
         let binder = ContainedBinder::new(
@@ -808,6 +1035,7 @@ mod tests {
             required_source_ipv4: Some("127.0.0.1".into()),
             fail_closed: true,
             validate_dns: false,
+            dns_servers: vec!["127.0.0.1:9".into()],
             ..Default::default()
         };
         let binder = ContainedBinder::new(
@@ -1162,5 +1390,85 @@ mod tests {
         assert!(!gate.traffic_allowed());
         let report = rx.recv().await.unwrap();
         assert_eq!(report.status, NetworkContainmentStatus::BlockedFailClosed);
+    }
+
+    struct CountingProbe {
+        find_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl InterfaceProbe for CountingProbe {
+        fn list(&self) -> Vec<InterfaceInfo> {
+            vec![InterfaceInfo {
+                name: "tun0".into(),
+                status: swarmotter_core::net::InterfaceStatus::Up,
+                addresses: vec!["10.8.0.2".parse().unwrap()],
+            }]
+        }
+
+        fn find(&self, name: &str) -> Option<InterfaceInfo> {
+            self.find_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.list().into_iter().find(|iface| iface.name == name)
+        }
+
+        fn source_assigned(&self, addr: &str, _iface: Option<&str>) -> bool {
+            addr == "10.8.0.2"
+        }
+
+        fn route_valid(&self, _config: &NetworkConfig) -> bool {
+            true
+        }
+
+        fn dns_constrained(&self, _config: &NetworkConfig) -> bool {
+            true
+        }
+
+        fn namespace_available(&self, _ns: &str) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn source_only_config_pins_egress_to_the_source_interface() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let config = NetworkConfig {
+            mode: NetworkContainmentMode::Strict,
+            required_source_ipv4: Some("127.0.0.1".into()),
+            fail_closed: true,
+            validate_route: false,
+            validate_dns: false,
+            ..Default::default()
+        };
+        let binder = ContainedBinder::new(config, Arc::new(swarmotter_core::net::OsInterfaceProbe));
+        let stream = binder.connect_peer(address).await.unwrap();
+        let accepted = listener.accept().await.unwrap().0;
+        assert_eq!(accepted.peer_addr().unwrap(), stream.local_addr().unwrap());
+        drop((stream, accepted));
+    }
+
+    #[tokio::test]
+    async fn repeated_policy_checks_reuse_cached_probe_result() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let config = NetworkConfig {
+            mode: NetworkContainmentMode::Strict,
+            required_interface: Some("tun0".into()),
+            required_source_ipv4: Some("10.8.0.2".into()),
+            fail_closed: true,
+            ..Default::default()
+        };
+        let binder = ContainedBinder::new(
+            config.clone(),
+            Arc::new(CountingProbe {
+                find_calls: calls.clone(),
+            }),
+        );
+        for _ in 0..50 {
+            assert!(binder.traffic_allowed());
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        binder.update_config(config).await;
+        assert!(binder.traffic_allowed());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 }

@@ -4,6 +4,7 @@
 
 use axum::{extract::State, response::Response, Json};
 use swarmotter_core::config::Config;
+use swarmotter_core::rss::redact_feed_url;
 
 use crate::error::{err_response, into_response, ok_empty_response};
 use crate::state::{SettingsPatch, SharedState};
@@ -12,6 +13,9 @@ pub async fn get_settings(State(state): State<SharedState>) -> Response {
     let mut cfg = state.daemon.get_config().await;
     cfg.api.auth_token = None;
     cfg.network.socks5.password = None;
+    for subscription in &mut cfg.rss.subscriptions {
+        subscription.url = redact_feed_url(&subscription.url);
+    }
     into_response(Ok(cfg))
 }
 
@@ -42,8 +46,27 @@ pub async fn replace_settings(
     {
         config.network.socks5.password = current.network.socks5.password;
     }
+    // The read view redacts feed query credentials. A client that round-trips
+    // an unchanged redacted URL must not overwrite the stored secret.
+    for subscription in &mut config.rss.subscriptions {
+        if let Some(existing) = current
+            .rss
+            .subscriptions
+            .iter()
+            .find(|candidate| candidate.id == subscription.id)
+        {
+            if subscription.url == redact_feed_url(&existing.url) {
+                subscription.url = existing.url.clone();
+            }
+        }
+    }
     match state.daemon.replace_config(config).await {
-        Ok(result) => into_response(Ok(result)),
+        Ok(mut result) => {
+            for subscription in &mut result.config.rss.subscriptions {
+                subscription.url = redact_feed_url(&subscription.url);
+            }
+            into_response(Ok(result))
+        }
         Err(e) => err_response(e),
     }
 }

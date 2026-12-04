@@ -123,6 +123,14 @@ ADR-0009 and ADR-0010.
   Auth-disabled mode and missing/invalid/duplicate credentials return 403 before
   extraction or mutation. A token never exempts an HTTP(S) Origin from the
   same-origin rule.
+- When authentication is disabled, Origin/Host equality is not sufficient:
+  loopback Host names, IP literals, and `api.trusted_hosts` entries are the only
+  accepted Hosts. This blocks DNS-rebinding pages while preserving trusted-LAN
+  and reverse-proxy deployments. The rule is evaluated before extraction or any
+  daemon call.
+- Native JSON/query extractor failures are translated into the standard
+  envelope with code `invalid_request` and status 400/413/415/422; compatibility
+  surfaces retain their documented error bodies.
 - Authentication policy is shared: when API auth is enabled, compatibility
   adapters must map their auth mechanism back to `api.auth_token`, including
   `/api/v2` Bearer and SID-cookie flows.

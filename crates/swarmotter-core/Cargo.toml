@@ -27,6 +27,7 @@ http-body-util = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 webpki-roots = { workspace = true }
+getrandom = { workspace = true }
 
 [dev-dependencies]
 rcgen = "0.14"

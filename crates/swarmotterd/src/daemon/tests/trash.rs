@@ -158,6 +158,68 @@ async fn preview_dry_run_then_trash_and_restore_preserves_exact_paths() {
 }
 
 #[tokio::test]
+async fn failed_persistence_rolls_back_trash_and_keeps_payload() {
+    let root = unique_dir("trash-persist-rollback");
+    let state_path = root.join("state.json");
+    let runtime = runtime_with_trash(&root, &state_path).await;
+    let (key, paths, _) = add_multi_file_torrent(&runtime, &root).await;
+    runtime.inject_next_state_persistence_failure();
+    let applied = DaemonOps::apply_trash(
+        &*runtime,
+        TrashSelectionRequest {
+            hashes: vec![key.to_locator()],
+            rule: None,
+            mode: TrashSelectionMode::Torrent,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied.items.len(), 1);
+    assert_eq!(applied.items[0].status, "failed");
+    assert!(runtime.registry.lock().await.contains(&key));
+    assert!(paths.iter().all(|path| path.exists()));
+    assert_eq!(std::fs::read(&paths[0]).unwrap(), b"one");
+    assert_eq!(std::fs::read(&paths[1]).unwrap(), b"two");
+    assert!(DaemonOps::trash_status(&*runtime)
+        .await
+        .unwrap()
+        .entries
+        .is_empty());
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn failed_trash_rollback_retains_a_restorable_entry() {
+    let root = unique_dir("trash-rollback-retain");
+    let state_path = root.join("state.json");
+    let runtime = runtime_with_trash(&root, &state_path).await;
+    let (key, _paths, _) = add_multi_file_torrent(&runtime, &root).await;
+    runtime.inject_next_state_persistence_failure();
+    runtime.inject_trash_rollback_conflict();
+    let applied = DaemonOps::apply_trash(
+        &*runtime,
+        TrashSelectionRequest {
+            hashes: vec![key.to_locator()],
+            rule: None,
+            mode: TrashSelectionMode::Torrent,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied.items.len(), 1);
+    assert_eq!(applied.items[0].status, "failed");
+    assert!(!runtime.registry.lock().await.contains(&key));
+    let status = DaemonOps::trash_status(&*runtime).await.unwrap();
+    assert_eq!(status.entries.len(), 1, "{status:?}");
+    assert!(root
+        .join("trash")
+        .join("entries")
+        .join(&status.entries[0].id)
+        .exists());
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
 async fn stale_partial_and_orphan_cleanup_keeps_live_record_and_restores() {
     let root = unique_dir("trash-stale");
     let state_path = root.join("state.json");

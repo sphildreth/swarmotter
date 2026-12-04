@@ -1446,3 +1446,26 @@ async fn injected_flush_failure_at_eviction_reaches_the_caller() {
     }
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[tokio::test]
+async fn payload_open_rejects_symlinked_paths() {
+    let root = unique_dir("symlink-root");
+    let outside = unique_dir("symlink-outside");
+    let target = outside.join("target.bin");
+    std::fs::write(&target, b"untouched").unwrap();
+    let link = root.join("link.bin");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let bytes = build_single_file_torrent("link.bin", b"x", 1, None, false);
+    let meta = parse_torrent(&bytes).unwrap();
+    let store = StorageIo::new(meta, root.clone());
+    let error = store.write_piece(0, b"x").await.unwrap_err();
+    assert!(
+        error.to_string().contains("symlink"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+
+    std::fs::remove_dir_all(root).ok();
+    std::fs::remove_dir_all(outside).ok();
+}

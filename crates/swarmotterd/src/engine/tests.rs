@@ -2782,3 +2782,17 @@ async fn pieces_verified_during_a_checkpoint_remain_dirty() {
     assert!(engine.resume_checkpoint_due(false).await.is_some());
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn peer_source_provenance_is_bounded() {
+    use swarmotter_core::models::peer::PeerSource;
+    use swarmotter_core::peer::PeerAddr;
+
+    let mut state = EngineState::default();
+    let peers = (0..super::PEER_SOURCE_MAX_ENTRIES + 128).map(|port| PeerAddr {
+        ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        port: u16::try_from(port).unwrap(),
+    });
+    state.record_peer_sources(peers, PeerSource::Dht);
+    assert_eq!(state.peer_sources.len(), super::PEER_SOURCE_MAX_ENTRIES);
+}

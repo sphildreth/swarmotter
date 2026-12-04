@@ -126,6 +126,13 @@ exact webseed Range/Content-Range semantics are enforced. UDP scrape is
 unsupported and makes no network call; UDP announce remains contained and
 supported unless SOCKS5 TCP-only mode is enabled.
 
+Torrent hostname resolution is also contained: queries use binder-provided UDP
+sockets with a contained TCP fallback, not the OS resolver. `network.dns_servers`
+can name endpoints explicitly; otherwise non-loopback `resolv.conf` servers or
+`resolvectl dns <interface>` link DNS are used. If no resolver can be proven
+reachable through the configured path, hostname resolution fails closed. A
+source-only configuration pins egress to the source address's owning interface.
+
 When RSS polling or an attachment fetch is blocked, SwarmOtter does not add the
 listing. Failed feed/attachment decisions remain visible and retryable, and the
 shared RSS history database records the error state. The control plane remains
@@ -203,9 +210,8 @@ allow_ipv6 = true
 
 On Linux, SwarmOtter enforces sockets with device-bound sockets. IPv4 and IPv6
 connections are both allowed when the interface has usable addresses and both
-`network.allow_ipv6` and `torrent.allow_ipv6` are true. Hostname resolution is
-allowed only when DNS is also proven constrained to the configured path, such
-as systemd-resolved link DNS reported by `resolvectl dns br0`.
+`network.allow_ipv6` and `torrent.allow_ipv6` are true. Hostname queries are
+sent through those same contained sockets; they do not use the OS resolver.
 
 ## DNS policy
 
@@ -214,8 +220,11 @@ not escape through an unconstrained resolver.
 
 Use one of these patterns:
 
-- Bind to an interface whose DNS is visible to the Linux probe, such as
-  systemd-resolved link DNS from `resolvectl dns br0`.
+- Let SwarmOtter discover non-loopback `resolv.conf` servers or systemd-resolved
+  link DNS from `resolvectl dns br0`; queries still go through the contained
+  sockets.
+- Set `network.dns_servers` to the VPN-provided resolver addresses when the
+  host resolver is not discoverable.
 - Use a contained network namespace or container network where DNS is part of
   the contained path.
 - Use IP-literal peers, trackers, and bootstrap nodes when DNS containment is

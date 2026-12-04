@@ -758,31 +758,70 @@ impl StorageIo {
             .map_err(|error| CoreError::Storage(format!("configure CoW strategy task: {error}")))?
     }
 
-    /// Atomically create a writable payload file when absent. Explicit NOCOW
-    /// handling is checked before any size change or payload write; when a
-    /// file already exists, its flags are inspected but never modified.
+    /// Open a writable payload file while refusing symlinked path components.
+    /// The final open uses `O_NOFOLLOW`; parent components are checked before
+    /// creation/opening so a pre-existing symlink cannot redirect payload I/O
+    /// outside the configured storage root.
     async fn open_writable_payload_file(&self, path: &Path) -> Result<fs::File> {
+        self.ensure_no_symlink_components(path).await?;
         self.ensure_cow_strategy_supported_for_path(path).await?;
-        let mut create_options = fs::OpenOptions::new();
-        create_options.read(true).write(true).create_new(true);
-        match create_options.open(path).await {
-            Ok(file) => {
-                self.apply_cow_strategy_to_new_file(path, true).await?;
-                Ok(file)
+        let path_for_open = path.to_path_buf();
+        let file = tokio::task::spawn_blocking(move || {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut options = std::fs::OpenOptions::new();
+            options
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW);
+            match options.create_new(true).open(&path_for_open) {
+                Ok(file) => Ok((file, true)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let mut existing = std::fs::OpenOptions::new();
+                    existing
+                        .read(true)
+                        .write(true)
+                        .truncate(false)
+                        .custom_flags(libc::O_NOFOLLOW);
+                    existing.open(&path_for_open).map(|file| (file, false))
+                }
+                Err(error) => Err(error),
             }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let file = fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .truncate(false)
-                    .open(path)
-                    .await
-                    .map_err(CoreError::from)?;
-                self.ensure_existing_file_matches_cow_strategy(path).await?;
-                Ok(file)
-            }
-            Err(error) => Err(CoreError::from(error)),
+        })
+        .await
+        .map_err(|error| CoreError::Storage(format!("open payload file task: {error}")))?;
+        let (file, created) = file.map_err(CoreError::from)?;
+        let file = fs::File::from_std(file);
+        if created {
+            self.apply_cow_strategy_to_new_file(path, true).await?;
+        } else {
+            self.ensure_existing_file_matches_cow_strategy(path).await?;
         }
+        Ok(file)
+    }
+
+    async fn ensure_no_symlink_components(&self, path: &Path) -> Result<()> {
+        let relative = path.strip_prefix(&self.download_dir).map_err(|_| {
+            CoreError::Storage(format!(
+                "payload path is outside its storage root: {}",
+                path.display()
+            ))
+        })?;
+        let mut current = self.download_dir.clone();
+        for component in relative.components() {
+            current.push(component.as_os_str());
+            match fs::symlink_metadata(&current).await {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(CoreError::Storage(format!(
+                        "payload path contains a symlink component: {}",
+                        current.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(CoreError::from(error)),
+            }
+        }
+        Ok(())
     }
 
     async fn ensure_cow_strategy_supported_for_path(&self, path: &Path) -> Result<()> {
@@ -1846,6 +1885,8 @@ impl StorageIo {
                     target.display()
                 )));
             }
+            self.ensure_no_symlink_components(&source).await?;
+            destination.ensure_no_symlink_components(&target).await?;
             let kind = match fs::symlink_metadata(&source).await {
                 Ok(metadata) if metadata.is_file() && metadata.len() <= expected.length => {
                     MoveEntryKind::Existing
@@ -1889,6 +1930,7 @@ impl StorageIo {
         let mut failures = Vec::new();
         for i in 0..self.meta.files.len() {
             let p = self.file_path(i)?;
+            self.ensure_no_symlink_components(&p).await?;
             match fs::remove_file(&p).await {
                 Ok(()) => cleanup_empty_parents(p.parent(), &self.download_dir).await,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

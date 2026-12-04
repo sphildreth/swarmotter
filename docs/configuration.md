@@ -288,6 +288,7 @@ mode = "act"  # optional; defaults to act
 | `bind_address` | `"127.0.0.1:9091"` | Address for the Web UI and API control plane. |
 | `require_auth` | `false` | Requires API/Web UI token auth. Strongly recommended for non-loopback listeners. |
 | `auth_token` | unset | Required when `require_auth = true`. |
+| `trusted_hosts` | empty | Hostnames accepted by the unauthenticated control plane (for example `swarmotter.lan`). Loopback names and IP-literal Hosts are always accepted; DNS names are rejected by default to prevent DNS rebinding. No effect when authentication is enabled. |
 | `max_request_body_bytes` | `16777216` | Maximum API request body size, including `.torrent` uploads. |
 
 Chrome Manifest V3 extension service workers are deliberate cross-origin API
@@ -566,7 +567,8 @@ snapshot.
 | `allow_ipv6` | `true` | Enables IPv6 torrent networking when the path is contained. |
 | `fail_closed` | `true` | Blocks torrent networking when strict containment is unhealthy. |
 | `validate_route` | `false` | Requires route validation when supported by the probe. |
-| `validate_dns` | `false` | Reports `dns_not_constrained` in network health when DNS cannot be proven constrained. Hostname resolution is still fail-closed unless DNS is constrained or a network namespace is used. |
+| `validate_dns` | `false` | Reports `dns_not_constrained` in network health when DNS cannot be proven constrained. Torrent hostname resolution itself uses contained UDP/TCP queries, never a system resolver, outside a current network namespace or `mode = "disabled"`. |
+| `dns_servers` | empty | Explicit DNS endpoints (`IP` or `IP:port`) for contained torrent hostname queries. Empty discovers non-loopback `resolv.conf` servers or link DNS via `resolvectl dns <interface>`. No discovered server fails closed in contained mode. |
 
 ### `[network.socks5]`
 

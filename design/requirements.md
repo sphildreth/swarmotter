@@ -139,14 +139,19 @@ time or duration estimates.
   report available capacity as `null`. Tracker, webseed, DHT, and DNS activity
   is explicitly outside this peer-session budget.
 - **API:** complete REST API covering all user-facing features, JSON
-  request/response, consistent errors, stable identifiers, API versioning,
-  WebSocket/SSE event updates.
+  request/response, consistent errors (including extractor rejections), stable
+  identifiers, API versioning, WebSocket/SSE event updates, and a Host
+  allowlist for the unauthenticated control plane that blocks DNS rebinding
+  while permitting configured trusted names.
 - **Web UI:** torrent list, add dialog, details, files, peers, trackers,
   activity/stats, settings, network health, watch-folder status, logs/errors.
   Function over form (see ADR-0006).
 - **Network containment:** strict torrent traffic containment through a
-  configured network path, fail-closed behavior, control plane separate from
-  data plane (see `vpn-network-containment.md`).
+  configured network path, fail-closed behavior, contained DNS queries (never
+  the OS resolver outside a namespace or disabled mode), source-interface
+  pinning for source-only configurations, an independent inbound listener
+  session ceiling, and control plane separate from data plane (see
+  `vpn-network-containment.md`).
 - **Configuration:** config file plus environment variable overrides,
   validation, safe defaults, startup failure on invalid required settings,
   runtime updates where safe.
@@ -236,8 +241,10 @@ for `v1.0.0` only when every item in the `v1.0.0` completion checklist (see
 
 The full requirements and implementation plan, including the complete `v1.0.0`
 checklist and data models, lives in `design/PRD.md`. This document summarizes
-required capabilities; `PRD.md` remains the detailed reference. When this
-document and `PRD.md` diverge, treat it as a documentation issue to resolve
+required capabilities; `PRD.md` remains the detailed reference for the original
+v1 scope, while post-v1 capabilities are indexed in
+[v1-traceability.md](v1-traceability.md). When this document, `PRD.md`, and the
+traceability matrix diverge, treat it as a documentation issue to resolve
 immediately.
 
 ## Traceability

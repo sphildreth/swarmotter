@@ -64,6 +64,8 @@ feature completion and acceptance criteria, not by time estimates.
   parsing; bounded local eMule/PeerGuardian imports; manual-ban and peer-ID
   prefix decisions; and fail-closed compile failure behavior.
 - Network containment validation logic.
+- Random-input parser smoke coverage (`parser_smoke`) for bencoded metainfo,
+  magnet, and feed parsers; CI runs it with the normal test suite.
 - SOCKS5 TCP proxy framing and policy: no-auth and RFC 1929 negotiation,
   domain-form remote DNS, IP-literal peer targets, malformed/refused replies,
   proxy-host-only contained resolution, credential bounds, and rejection of
@@ -344,6 +346,17 @@ transition.
   `blocked_fail_closed` through the production control API.
 - Config matrix (ADR-0051): omitted table/file, strict with path, explicit
   disabled, partial network table, env override, and `--check-config`.
+- Contained DNS (ADR-0091): a local UDP DNS fixture proves `resolve_host` uses
+  binder sockets and parses A answers; missing servers fail closed; explicit
+  `network.dns_servers` bypasses host resolver discovery.
+- Host allowlisting (ADR-0091): a same-origin `Origin`/`Host` for an attacker
+  DNS name is rejected on the unauthenticated control plane, while loopback,
+  IP-literal, and `api.trusted_hosts` forms are accepted.
+- Probe cache (ADR-0091): repeated policy checks call the injected probe once
+  per bounded interval, and a configuration replacement invalidates the cache.
+- Source-only pinning (ADR-0091): a real loopback connection succeeds when the
+  source address is resolved to its owning interface and fails closed when the
+  owning device is undiscoverable.
 - Privileged Linux namespace transition (ADR-0051):
   `scripts/test-network-containment-transition.sh` creates two temporary
   PID-qualified namespaces joined by a veth pair with no default route. It
@@ -358,6 +371,16 @@ transition.
   no capabilities.
 
 ### Storage tests
+
+- Trash failure atomicity (ADR-0093): an injected persistence failure rolls the
+  payload back and preserves the live record; a failed rollback retains the
+  entry instead of deleting it; trash apply stops writers before moving.
+- Reset serialization (ADR-0093): reset holds the storage-ownership lock,
+  deletes before clearing runtime state, and preserves the master pause switch.
+- Symlink safety: payload opens reject a symlinked path and a symlink target is
+  not modified.
+- uTP backpressure (ADR-0092): a delayed sink receives a multi-megabyte stream
+  in full while the producer queue applies backpressure.
 
 - Fast resume.
 - Concurrent magnet resolution, preview and save across restart, including

@@ -74,6 +74,7 @@ async fn reset_downloads_clears_storage_roots_registry_and_logs() {
         .add(Torrent::new(meta, 1))
         .unwrap();
     runtime.queue.lock().await.add(hash);
+    runtime.queue.lock().await.set_paused(true);
     runtime
         .engine_retry_after
         .write()
@@ -92,6 +93,10 @@ async fn reset_downloads_clears_storage_roots_registry_and_logs() {
         .contains(&incomplete_dir.display().to_string()));
     assert!(runtime.registry.lock().await.torrents.is_empty());
     assert!(runtime.queue.lock().await.order.is_empty());
+    assert!(
+        runtime.queue.lock().await.is_paused(),
+        "reset must preserve the durable master traffic switch"
+    );
     assert!(runtime.engine_retry_after.read().await.is_empty());
     assert!(download_dir.is_dir());
     assert!(incomplete_dir.is_dir());

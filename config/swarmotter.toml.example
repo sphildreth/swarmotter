@@ -11,6 +11,10 @@ bind_address = "127.0.0.1:9091"
 # is disabled, every client that can reach bind_address can control SwarmOtter.
 require_auth = false
 # auth_token = "change-me"
+# When authentication is disabled, DNS names are rejected as Host headers to
+# prevent DNS rebinding. Add each trusted LAN or reverse-proxy hostname here;
+# loopback names and IP-literal hosts are always accepted.
+# trusted_hosts = ["swarmotter.lan"]
 # Maximum API request body size in bytes.
 max_request_body_bytes = 16777216
 
@@ -63,8 +67,12 @@ required_interface = "br0"
 allow_ipv6 = true
 fail_closed = true
 validate_route = true
-# Linux/systemd-resolved interface DNS is validated against required_interface
-# before torrent hostname resolution is allowed.
+# Torrent hostname queries are sent through contained UDP/TCP sockets. Leave
+# this list empty to discover non-loopback resolv.conf servers or systemd-
+# resolved link DNS; set it explicitly when the resolver is not discoverable.
+# dns_servers = ["10.8.0.1", "10.8.0.2"]
+# Report a DNS containment health failure when the selected path cannot prove
+# a constrained resolver.
 validate_dns = true
 
 # --- Optional contained SOCKS5 TCP CONNECT proxy ---

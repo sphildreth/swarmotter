@@ -330,12 +330,7 @@ impl TorrentEngine {
             s.tracker_announces.insert(url.clone(), snapshot);
         }
         for (url, peers) in &outcome.tracker_peers {
-            for peer in peers {
-                s.peer_sources
-                    .entry(peer.socket_addr())
-                    .or_default()
-                    .insert(PeerSource::Tracker(url.clone()));
-            }
+            s.record_peer_sources(peers.iter().copied(), PeerSource::Tracker(url.clone()));
         }
         if outcome.ok {
             s.tracker_swarm_populated = outcome.tracker_results.values().any(|snapshot| {

@@ -339,6 +339,13 @@ pub struct DaemonRuntime {
     /// Deterministic shared-add persistence failure injection.
     #[cfg(test)]
     add_mutation_fail_persistence: Arc<AtomicBool>,
+    /// Deterministic one-shot state-save failure injection used by
+    /// transactional rollback tests (for example trash and reset).
+    #[cfg(test)]
+    fail_next_state_persist: Arc<AtomicBool>,
+    /// Deterministic rollback conflict for trash retention tests.
+    #[cfg(test)]
+    trash_rollback_conflict: Arc<AtomicBool>,
     /// Deterministic pause between bounded watch read and metadata recheck.
     #[cfg(test)]
     watch_after_read_pause: AsyncTestPause,

@@ -749,6 +749,15 @@ impl DaemonRuntime {
         let Some(path) = self.state_path.clone() else {
             return Ok(());
         };
+        #[cfg(test)]
+        if self
+            .fail_next_state_persist
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(CoreError::Storage(
+                "injected daemon state persistence failure".into(),
+            ));
+        }
         let mut timer = crate::persistence_metrics::SaveTimer::new();
         let _write_guard = self.state_write_lock.lock().await;
         timer.locked();
@@ -1780,6 +1789,16 @@ impl DaemonRuntime {
     pub(super) fn inject_add_mutation_persistence_failure(&self) {
         self.add_mutation_fail_persistence
             .store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn inject_next_state_persistence_failure(&self) {
+        self.fail_next_state_persist.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn inject_trash_rollback_conflict(&self) {
+        self.trash_rollback_conflict.store(true, Ordering::Release);
     }
 
     pub(super) fn add_mutation_persistence_failure_injected(&self) -> bool {

@@ -49,10 +49,13 @@ pub enum TorrentListGroupBy {
     Performance,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
 pub struct TorrentListQuery {
     #[serde(default)]
     pub q: Option<String>,
+    /// Case-insensitive name-only filter used by the grid's Name column.
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(default)]
     pub state: Option<String>,
     #[serde(default)]
@@ -71,6 +74,18 @@ pub struct TorrentListQuery {
     pub min_down_rate: Option<u64>,
     #[serde(default)]
     pub min_up_rate: Option<u64>,
+    #[serde(default)]
+    pub min_size: Option<u64>,
+    #[serde(default)]
+    pub max_size: Option<u64>,
+    #[serde(default)]
+    pub min_progress: Option<f64>,
+    #[serde(default)]
+    pub max_progress: Option<f64>,
+    #[serde(default)]
+    pub min_ratio: Option<f64>,
+    #[serde(default)]
+    pub max_ratio: Option<f64>,
     #[serde(default)]
     pub sort: Option<TorrentListSort>,
     #[serde(default)]
@@ -171,6 +186,7 @@ pub(super) fn filter_torrent_rows<T: Borrow<TorrentSummary>>(
     query: &TorrentListQuery,
 ) -> Vec<T> {
     let q = query.q.as_deref().map(normalize_filter_text);
+    let name = query.name.as_deref().map(normalize_filter_text);
     let states = token_set(query.state.as_deref());
     let health = token_set(query.health.as_deref());
     let labels = token_set(query.label.as_deref());
@@ -182,6 +198,11 @@ pub(super) fn filter_torrent_rows<T: Borrow<TorrentSummary>>(
             let row = row.borrow();
             if let Some(q) = &q {
                 if !torrent_matches_search(row, q) {
+                    return false;
+                }
+            }
+            if let Some(name) = &name {
+                if !normalize_filter_text(&row.name).contains(name) {
                     return false;
                 }
             }
@@ -220,6 +241,32 @@ pub(super) fn filter_torrent_rows<T: Borrow<TorrentSummary>>(
                 return false;
             }
             if query.min_up_rate.is_some_and(|min| row.rate_up < min) {
+                return false;
+            }
+            if !row.needs_metadata {
+                if query.min_size.is_some_and(|min| row.total_length < min)
+                    || query.max_size.is_some_and(|max| row.total_length > max)
+                {
+                    return false;
+                }
+            } else if query.min_size.is_some_and(|min| min > 0) {
+                // An unresolved magnet has no comparable payload size.
+                return false;
+            }
+            let progress = (!row.needs_metadata && row.total_length > 0)
+                .then(|| row.bytes_completed as f64 * 100.0 / row.total_length as f64);
+            if query
+                .min_progress
+                .is_some_and(|min| progress.is_none_or(|p| p < min))
+                || query
+                    .max_progress
+                    .is_some_and(|max| progress.is_none_or(|p| p > max))
+            {
+                return false;
+            }
+            if query.min_ratio.is_some_and(|min| row.ratio < min)
+                || query.max_ratio.is_some_and(|max| row.ratio > max)
+            {
                 return false;
             }
             true

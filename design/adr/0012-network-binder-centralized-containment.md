@@ -68,6 +68,8 @@ directly.
 - The control plane (API/Web UI) remains independently bound and is unaffected.
 - Tests use `LoopbackBinder`, keeping the engine deterministic and offline.
 
+This decision is amended by ADR-0091 for bounded probe evaluation caching.
+
 ## Related Documents
 
 - `crates/swarmotter-core/src/net/binder.rs`

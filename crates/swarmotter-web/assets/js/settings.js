@@ -668,6 +668,12 @@ $("#settings-editor").addEventListener("submit", async (event) => {
     saving = true;
     $("#save-settings-btn").disabled = true;
     const nextConfig = collectSettingsConfig();
+    // RSS subscriptions and trash retention are edited in their own views.
+    // Re-read them immediately before a full replacement so an edit made while
+    // this form was open is not overwritten by the stale snapshot.
+    const latest = await requests.api("/settings");
+    nextConfig.rss = latest.rss;
+    nextConfig.trash = latest.trash;
     form.inert = true;
     const { result, persistenceError } = await replaceSettingsWithRuntimeFallback(nextConfig);
     if (persistenceError) {

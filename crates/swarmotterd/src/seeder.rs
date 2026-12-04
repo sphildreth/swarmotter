@@ -41,6 +41,15 @@ use crate::peer_permits::{PeerPermit, PeerPermitPool, PeerSessionBudget};
 
 #[cfg(test)]
 const DEFAULT_MAX_INBOUND_SESSIONS: usize = 256;
+/// Hard ceiling on concurrent inbound hub sessions, independent of
+/// `bandwidth.max_peers`. Zero/unlimited peer configuration must not remove
+/// the listener's own resource bound: every accepted socket consumes a file
+/// descriptor and a task until its handshake/idle timeout.
+const MAX_HUB_INBOUND_SESSIONS: usize = 1024;
+/// Maximum peer-wire block length served from storage. Standard clients use
+/// 16 KiB blocks; 128 KiB matches the downloader-serving tolerance while
+/// bounding the allocation a peer can request.
+const MAX_SERVED_BLOCK_BYTES: usize = 128 * 1024;
 
 /// A torrent registered with the process-wide inbound peer listener.
 #[derive(Clone)]
@@ -401,6 +410,16 @@ impl SeederHub {
                             reason = decision.audit_reason(),
                             detail = ?decision.rejection_message(),
                             "inbound peer rejected before session admission"
+                        );
+                        drop(stream);
+                        continue;
+                    }
+                    if sessions.len() >= MAX_HUB_INBOUND_SESSIONS {
+                        tracing::warn!(
+                            peer = %peer_addr,
+                            active = sessions.len(),
+                            limit = MAX_HUB_INBOUND_SESSIONS,
+                            "inbound peer session hard limit reached; socket rejected"
                         );
                         drop(stream);
                         continue;
@@ -929,6 +948,7 @@ async fn serve_downloader_peer(
     let piece_count = meta.piece_count();
     let mut availability_tick = tokio::time::interval(Duration::from_secs(1));
     availability_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut announce_due = true;
     let mut read_message = Box::pin(reader.read_message());
     let mut idle_timeout = Box::pin(tokio::time::sleep(Duration::from_secs(120)));
     loop {
@@ -938,7 +958,7 @@ async fn serve_downloader_peer(
                     return Ok(());
                 }
             }
-            _ = availability_tick.tick() => {}
+            _ = availability_tick.tick() => { announce_due = true; }
             _ = &mut idle_timeout => return Ok(()),
             msg = &mut read_message => {
                 drop(read_message);
@@ -957,7 +977,7 @@ async fn serve_downloader_peer(
                                 continue;
                             }
                             let length = length as usize;
-                            if length == 0 || length > 128 * 1024 {
+                            if !served_block_length_is_valid(length) {
                                 idle_timeout.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(120));
                                 continue;
                             }
@@ -992,31 +1012,33 @@ async fn serve_downloader_peer(
                 idle_timeout.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(120));
             }
         }
-        // Availability updates: newly verified pieces are announced with a
-        // bounded fan-out per iteration.
-        let mut sent = 0usize;
-        let newly_verified = {
-            let s = state.lock().await;
-            s.pieces_have.clone()
-        };
-        for piece in 0..piece_count {
-            if newly_verified.has(piece) && !announced.has(piece) {
-                peer::write_message(
-                    &mut write_half,
-                    &Message::Have {
-                        piece: piece as u32,
-                    },
-                )
-                .await?;
-                announced.set(piece);
-                sent += 1;
-                if sent >= 64 {
-                    break;
+        // Availability updates are coalesced to the one-second tick instead of
+        // cloning and scanning the whole bitfield after every inbound message.
+        if std::mem::take(&mut announce_due) {
+            let mut sent = 0usize;
+            let newly_verified = {
+                let s = state.lock().await;
+                s.pieces_have.clone()
+            };
+            for piece in 0..piece_count {
+                if newly_verified.has(piece) && !announced.has(piece) {
+                    peer::write_message(
+                        &mut write_half,
+                        &Message::Have {
+                            piece: piece as u32,
+                        },
+                    )
+                    .await?;
+                    announced.set(piece);
+                    sent += 1;
+                    if sent >= 64 {
+                        break;
+                    }
                 }
             }
-        }
-        if sent > 0 {
-            write_half.flush().await.ok();
+            if sent > 0 {
+                write_half.flush().await.ok();
+            }
         }
     }
 }
@@ -1072,6 +1094,7 @@ async fn serve_downloader_v2_peer(
     let mut choking = true;
     let mut availability_tick = tokio::time::interval(Duration::from_secs(1));
     availability_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut announce_due = true;
     let mut read_message = Box::pin(reader.read_message());
     let mut idle_timeout = Box::pin(tokio::time::sleep(Duration::from_secs(120)));
     loop {
@@ -1081,7 +1104,7 @@ async fn serve_downloader_v2_peer(
                     return Ok(());
                 }
             }
-            _ = availability_tick.tick() => {}
+            _ = availability_tick.tick() => { announce_due = true; }
             _ = &mut idle_timeout => return Ok(()),
             message = &mut read_message => {
                 drop(read_message);
@@ -1146,26 +1169,28 @@ async fn serve_downloader_v2_peer(
                 idle_timeout.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(120));
             }
         }
-        let newly_verified = state.lock().await.pieces_have.clone();
-        let mut sent = 0usize;
-        for piece in 0..layout.piece_count() {
-            if newly_verified.has(piece) && !announced.has(piece) {
-                peer::write_message(
-                    &mut write_half,
-                    &Message::Have {
-                        piece: piece as u32,
-                    },
-                )
-                .await?;
-                announced.set(piece);
-                sent += 1;
-                if sent >= 64 {
-                    break;
+        if std::mem::take(&mut announce_due) {
+            let newly_verified = state.lock().await.pieces_have.clone();
+            let mut sent = 0usize;
+            for piece in 0..layout.piece_count() {
+                if newly_verified.has(piece) && !announced.has(piece) {
+                    peer::write_message(
+                        &mut write_half,
+                        &Message::Have {
+                            piece: piece as u32,
+                        },
+                    )
+                    .await?;
+                    announced.set(piece);
+                    sent += 1;
+                    if sent >= 64 {
+                        break;
+                    }
                 }
             }
-        }
-        if sent > 0 {
-            write_half.flush().await.map_err(CoreError::from)?;
+            if sent > 0 {
+                write_half.flush().await.map_err(CoreError::from)?;
+            }
         }
     }
 }
@@ -1656,6 +1681,12 @@ async fn serve_peer_session(
                     // Refuse while choked.
                     continue;
                 }
+                let requested_length = length as usize;
+                if !served_block_length_is_valid(requested_length) {
+                    // A peer may not turn the seeder into an arbitrary
+                    // allocation/read primitive with a huge Request length.
+                    continue;
+                }
                 let p = piece as usize;
                 if p >= piece_count {
                     continue;
@@ -1676,8 +1707,10 @@ async fn serve_peer_session(
                 } else {
                     storage.as_ref()
                 };
-                let length = length as usize;
-                let block = match read_storage.read_block(p, offset as u64, length).await {
+                let block = match read_storage
+                    .read_block(p, offset as u64, requested_length)
+                    .await
+                {
                     Ok(b) => b,
                     Err(e) => {
                         tracing::debug!(piece = p, error = %e, "seeding read_block failed");
@@ -1789,6 +1822,10 @@ async fn looks_like_plaintext_peer_handshake(stream: &tokio::net::TcpStream) -> 
     .await??)
 }
 
+fn served_block_length_is_valid(length: usize) -> bool {
+    length > 0 && length <= MAX_SERVED_BLOCK_BYTES
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1802,6 +1839,15 @@ mod tests {
     use swarmotter_core::storage::resume::PieceBitfield;
     use swarmotter_core::v2::v2_piece_root;
     use tokio::io::AsyncReadExt as _;
+
+    #[test]
+    fn served_block_length_bounds_reject_zero_and_oversized_requests() {
+        assert!(!served_block_length_is_valid(0));
+        assert!(served_block_length_is_valid(peer::BLOCK_SIZE as usize));
+        assert!(served_block_length_is_valid(MAX_SERVED_BLOCK_BYTES));
+        assert!(!served_block_length_is_valid(MAX_SERVED_BLOCK_BYTES + 1));
+        assert!(!served_block_length_is_valid(u32::MAX as usize));
+    }
 
     fn unique_dir(label: &str) -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!(

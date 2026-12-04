@@ -2,6 +2,8 @@
 
 //! Network containment configuration.
 
+use std::net::SocketAddr;
+
 use crate::error::{CoreError, Result};
 use crate::models::network::NetworkContainmentMode;
 use serde::{Deserialize, Serialize};
@@ -161,6 +163,13 @@ pub struct NetworkConfig {
     /// Validate that DNS is constrained as configured.
     #[serde(default)]
     pub validate_dns: bool,
+    /// DNS servers used for torrent hostname resolution. Entries are IP
+    /// addresses or `IP:port` authorities; a bare address uses port 53. Every
+    /// query is sent through the binder's contained UDP/TCP sockets. Empty
+    /// means discover link DNS (outside a namespace) or use the system
+    /// resolver inside a current network namespace.
+    #[serde(default)]
+    pub dns_servers: Vec<String>,
     /// Optional SOCKS5 TCP proxy for peer TCP, HTTP(S) tracker, and webseed
     /// traffic. The proxy itself remains subject to this network path.
     #[serde(default)]
@@ -169,6 +178,20 @@ pub struct NetworkConfig {
 
 fn default_true() -> bool {
     true
+}
+
+/// Parse a configured DNS server as `IP` (port 53) or `IP:port`.
+pub fn parse_dns_server(value: &str) -> Result<SocketAddr> {
+    let value = value.trim();
+    if let Ok(address) = value.parse::<SocketAddr>() {
+        return Ok(address);
+    }
+    let ip = value.parse::<std::net::IpAddr>().map_err(|_| {
+        CoreError::InvalidConfig(format!(
+            "network.dns_servers entry is not an IP endpoint: {value}"
+        ))
+    })?;
+    Ok(SocketAddr::new(ip, 53))
 }
 
 fn default_network_mode() -> NetworkContainmentMode {
@@ -193,6 +216,7 @@ impl Default for NetworkConfig {
             fail_closed: true,
             validate_route: false,
             validate_dns: false,
+            dns_servers: Vec::new(),
             socks5: Socks5ProxyConfig::default(),
         }
     }
@@ -203,6 +227,9 @@ impl NetworkConfig {
     /// or invalid settings.
     pub fn validate(&self) -> Result<()> {
         self.socks5.validate()?;
+        for server in &self.dns_servers {
+            parse_dns_server(server)?;
+        }
         if self.mode == NetworkContainmentMode::Strict {
             // Strict mode requires a configured path. An interface name is
             // enforceable by the daemon binder on supported platforms via

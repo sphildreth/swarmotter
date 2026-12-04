@@ -117,16 +117,25 @@ Live torrent sockets and data-plane name resolution are created exclusively
 through the `NetworkBinder` trait (`swarmotter-core::net::binder`),
 implemented by `ContainedBinder` in the daemon. The binder binds outbound TCP,
 UDP sockets, and inbound listeners to the configured source address or
-interface, re-evaluates containment before each connection, resolves hostnames
-through `resolve_host()` only after containment passes, and returns
+interface, checks the live gate and a bounded policy snapshot before each
+connection, resolves hostnames through `resolve_host()` only after containment
+passes, and returns
 `CoreError::NetworkBlocked` in strict fail-closed mode when the path or DNS
 policy is unavailable. On Linux, interface binding uses `SO_BINDTODEVICE`, so
 `required_interface = "br0"` can constrain torrent sockets to all current
 addresses on `br0` without pinning DHCP/SLAAC source addresses.
-Hostname resolution remains fail-closed: on Linux, interface-bound mode allows
-DNS only when the OS probe can tie DNS to the configured interface, such as
-systemd-resolved link DNS from `resolvectl dns br0`, or when static resolver
-routes go through the required interface.
+Hostname resolution is fail-closed and contained. `resolve_host()` sends DNS
+queries through binder-provided UDP sockets (with a contained TCP fallback for
+truncated responses); it does not call the OS resolver outside a current
+network namespace or explicit `mode = "disabled"`. `network.dns_servers` may
+name explicit endpoints; otherwise non-loopback `/etc/resolv.conf` servers are
+used, with `resolvectl dns <iface>` link DNS as the fallback when the system
+resolver is the local stub. No discoverable server blocks hostname resolution.
+Source-only configurations resolve the source address's owning interface and
+apply `SO_BINDTODEVICE`, so egress is not selected solely by destination route.
+The binder caches one policy evaluation for at most 500 ms; the live gate is
+checked before every operation and the health monitor remains authoritative for
+transitions (ADR-0091).
 
 `NetworkBinder::connect_host()` preserves a TCP target hostname until the
 binder chooses its connection strategy. When `[network.socks5]` is enabled,

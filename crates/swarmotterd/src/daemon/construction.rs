@@ -167,6 +167,10 @@ impl DaemonRuntime {
             #[cfg(test)]
             add_mutation_fail_persistence: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
+            fail_next_state_persist: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            trash_rollback_conflict: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
             watch_after_read_pause: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             storage_admission_pause: Arc::new(Mutex::new(None)),

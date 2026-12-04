@@ -106,8 +106,13 @@ that interface:
 resolvectl dns br0
 ```
 
-If this reports DNS servers for `br0`, current SwarmOtter builds allow torrent
-hostname resolution through that constrained path.
+If this reports DNS servers for `br0`, SwarmOtter can discover them for its
+contained DNS client. You can also set them explicitly:
+
+```toml
+[network]
+dns_servers = ["192.0.2.1"]
+```
 
 If DNS cannot be proven constrained and you still set:
 

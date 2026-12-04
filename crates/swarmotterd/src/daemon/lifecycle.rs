@@ -1918,7 +1918,12 @@ impl DaemonOps for DaemonRuntime {
     }
 
     async fn reset_downloads(&self) -> Result<ResetResult> {
+        // Reset must be serialized with add/move/remove and must not delete a
+        // payload that arrived after the initial snapshot. The master traffic
+        // switch is operator state, so preserve it across the reset.
+        let _storage_ownership = self.storage_ownership_lock.lock().await;
         let cfg = self.config.read().await.clone();
+        let was_paused = self.queue.lock().await.is_paused();
         let torrents: Vec<Torrent> = self
             .registry
             .lock()
@@ -1936,60 +1941,74 @@ impl DaemonOps for DaemonRuntime {
             self.queue_rss_removal(torrent).await;
         }
         self.stop_all_torrent_tasks(&registry_hashes).await;
-        self.clear_download_runtime_state().await;
 
         let mut storage_paths = Vec::new();
-        for torrent in &torrents {
-            let complete_dir = self.resolve_download_dir(torrent).await;
-            let active_dir = self.resolve_incomplete_dir_for(torrent).await;
-            let active_partial_file_suffix = Self::partial_file_suffix_for_active_storage(torrent);
-            let mut storages = vec![(
-                PathBuf::from(&active_dir),
-                storage_io_with_config(torrent.meta.clone(), PathBuf::from(&active_dir), &cfg)
-                    .with_partial_file_suffix(active_partial_file_suffix.clone()),
-            )];
-            if active_dir != complete_dir || active_partial_file_suffix.is_some() {
-                storages.push((
-                    PathBuf::from(&complete_dir),
-                    storage_io_with_config(
-                        torrent.meta.clone(),
+        let mut log_paths = Vec::new();
+        let mut storage_entries_removed = 0usize;
+        let mut log_files_cleared = 0usize;
+        let deletion: Result<()> = async {
+            for torrent in &torrents {
+                let complete_dir = self.resolve_download_dir(torrent).await;
+                let active_dir = self.resolve_incomplete_dir_for(torrent).await;
+                let active_partial_file_suffix =
+                    Self::partial_file_suffix_for_active_storage(torrent);
+                let mut storages = vec![(
+                    PathBuf::from(&active_dir),
+                    storage_io_with_config(torrent.meta.clone(), PathBuf::from(&active_dir), &cfg)
+                        .with_partial_file_suffix(active_partial_file_suffix.clone()),
+                )];
+                if active_dir != complete_dir || active_partial_file_suffix.is_some() {
+                    storages.push((
                         PathBuf::from(&complete_dir),
-                        &cfg,
-                    ),
-                ));
+                        storage_io_with_config(
+                            torrent.meta.clone(),
+                            PathBuf::from(&complete_dir),
+                            &cfg,
+                        ),
+                    ));
+                }
+                for (dir, storage) in storages {
+                    storage.remove_all().await?;
+                    push_display_path(&mut storage_paths, &dir);
+                }
             }
-            for (dir, storage) in storages {
-                storage.remove_all().await?;
+
+            let download_dir = cfg
+                .storage
+                .download_dir
+                .clone()
+                .unwrap_or_else(|| default_download_dir_string(&cfg));
+            let incomplete_dir = cfg
+                .storage
+                .incomplete_dir
+                .clone()
+                .unwrap_or_else(|| download_dir.clone());
+            for dir in unique_pathbufs([PathBuf::from(incomplete_dir), PathBuf::from(download_dir)])
+            {
+                storage_entries_removed =
+                    storage_entries_removed.saturating_add(remove_directory_contents(&dir).await?);
                 push_display_path(&mut storage_paths, &dir);
             }
-        }
 
-        let download_dir = cfg
-            .storage
-            .download_dir
-            .clone()
-            .unwrap_or_else(|| default_download_dir_string(&cfg));
-        let incomplete_dir = cfg
-            .storage
-            .incomplete_dir
-            .clone()
-            .unwrap_or_else(|| download_dir.clone());
-        let mut storage_entries_removed = 0usize;
-        for dir in unique_pathbufs([PathBuf::from(incomplete_dir), PathBuf::from(download_dir)]) {
-            storage_entries_removed =
-                storage_entries_removed.saturating_add(remove_directory_contents(&dir).await?);
-            push_display_path(&mut storage_paths, &dir);
+            if let Some(path) = &self.log_file_path {
+                truncate_log_file(path).await?;
+                log_files_cleared = 1;
+                push_display_path(&mut log_paths, path);
+            }
+            Ok(())
         }
-
-        let mut log_paths = Vec::new();
-        let mut log_files_cleared = 0usize;
-        if let Some(path) = &self.log_file_path {
-            truncate_log_file(path).await?;
-            log_files_cleared = 1;
-            push_display_path(&mut log_paths, path);
+        .await;
+        if let Err(error) = deletion {
+            // The library records remain live; discard removal evidence that
+            // was queued only for this failed reset.
+            for torrent in &torrents {
+                self.discard_pending_rss_removal(&torrent.key()).await;
+            }
+            return Err(error);
         }
 
         self.clear_download_runtime_state().await;
+        self.queue.lock().await.set_paused(was_paused);
         self.persist_state_full().await?;
 
         tracing::warn!(

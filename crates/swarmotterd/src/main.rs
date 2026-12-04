@@ -115,6 +115,16 @@ async fn run() -> Result<()> {
             "API and Web UI authentication is disabled on a non-loopback listener; every client that can reach this address can control SwarmOtter"
         );
     }
+    if config
+        .api
+        .auth_token
+        .as_deref()
+        .is_some_and(|token| token.len() < 16)
+    {
+        tracing::warn!(
+            "api.auth_token is shorter than 16 bytes; use a generated high-entropy token"
+        );
+    }
 
     // Validate network containment at startup. In strict mode with fail_closed,
     // this surfaces configuration/path issues immediately rather than at first

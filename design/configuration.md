@@ -35,7 +35,13 @@ updates use two API paths:
   and `torrent.utp_enabled = false`; the proxy layer rejects UDP tracker, DHT,
   uTP, and direct target-resolution paths rather than falling back. Router
   mapping remains a separately contained local-gateway operation.
-- API auth must require a non-empty token when enabled.
+- API auth must require a non-empty token when enabled. The unauthenticated
+  control plane accepts only loopback Hosts, IP-literal Hosts, or names in
+  `api.trusted_hosts`; this prevents DNS rebinding (ADR-0091).
+- Torrent hostname resolution uses contained DNS sockets and an explicit
+  `network.dns_servers` list, non-loopback `resolv.conf` servers, or
+  `resolvectl dns <iface>` link DNS. No discoverable resolver fails closed
+  outside a current network namespace or `mode = "disabled"` (ADR-0091).
 - Chrome extension API access requires authenticated mode plus the configured
   API token at the outer browser-origin guard. Merely retaining `auth_token`
   while `require_auth = false` never authorizes an extension Origin; no separate
@@ -44,7 +50,8 @@ updates use two API paths:
   operator may deliberately trust the reachable network and disable it
   (ADR-0049).
 - `GET /api/v1/settings` and full-replacement responses must redact
-  `api.auth_token` and `network.socks5.password`.
+  `api.auth_token`, `network.socks5.password`, and RSS feed query credentials.
+  A redacted RSS URL round-trip preserves the stored URL.
 - Full config replacement must preserve the existing auth token when the
   request omits it, and preserve a redacted SOCKS5 password only when its
   username is unchanged.

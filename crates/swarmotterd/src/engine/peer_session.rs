@@ -138,6 +138,7 @@ impl TorrentEngine {
         // Drive a small download loop: pick a missing piece the peer has,
         // request its blocks, assemble, verify, write.
         let deadline = Instant::now() + Duration::from_secs(30);
+        let mut next_availability_announce = std::time::Instant::now();
 
         loop {
             if Instant::now() > deadline {
@@ -458,16 +459,19 @@ impl TorrentEngine {
                     &self.limiter,
                 )
                 .await?;
-            for piece in 0..piece_count {
-                if have.has(piece) && !announced_pieces.has(piece) {
-                    peer::write_message(
-                        &mut write_half,
-                        &Message::Have {
-                            piece: piece as u32,
-                        },
-                    )
-                    .await?;
-                    announced_pieces.set(piece);
+            if std::time::Instant::now() >= next_availability_announce {
+                next_availability_announce = std::time::Instant::now() + Duration::from_secs(1);
+                for piece in 0..piece_count {
+                    if have.has(piece) && !announced_pieces.has(piece) {
+                        peer::write_message(
+                            &mut write_half,
+                            &Message::Have {
+                                piece: piece as u32,
+                            },
+                        )
+                        .await?;
+                        announced_pieces.set(piece);
+                    }
                 }
             }
         }
