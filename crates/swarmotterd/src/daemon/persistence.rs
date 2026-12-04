@@ -348,6 +348,7 @@ fn queue_fingerprint(queue: &QueueState<TorrentKey>) -> u64 {
 
 impl DaemonRuntime {
     pub async fn restore_persisted_state(&self) -> Result<usize> {
+        self.set_restore_phase(crate::daemon::reliability::RESTORE_PHASE_LOADING);
         let Some(path) = self.state_path.clone() else {
             return Ok(0);
         };
@@ -358,6 +359,7 @@ impl DaemonRuntime {
             return Ok(0);
         };
         self.restore_heartbeat();
+        self.set_restore_phase(crate::daemon::reliability::RESTORE_PHASE_RESTORING);
         let traffic_allowed = self.network_health.read().await.traffic_allowed;
         let restore_config = self.config.read().await.clone();
         let mut restored = TorrentRegistry::default();
@@ -542,7 +544,28 @@ impl DaemonRuntime {
         }
 
         let config = self.config.read().await.clone();
-        validate_restored_storage_ownership(restored.torrents.values(), &config)?;
+        let ownership_config = config.clone();
+        let ownership_torrents = restored.torrents.values().cloned().collect::<Vec<_>>();
+        self.reliability.restore_total.store(
+            ownership_torrents.len(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.reliability
+            .restore_checked
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.set_restore_phase(crate::daemon::reliability::RESTORE_PHASE_OWNERSHIP);
+        let checked = self.reliability.restore_checked.clone();
+        tokio::task::spawn_blocking(move || {
+            validate_restored_storage_ownership_with_progress(
+                ownership_torrents.iter(),
+                &ownership_config,
+                |count| checked.store(count, std::sync::atomic::Ordering::Relaxed),
+            )
+        })
+        .await
+        .map_err(|error| {
+            CoreError::Storage(format!("storage ownership validation task: {error}"))
+        })??;
 
         let known = restored.torrents.keys().copied().collect::<HashSet<_>>();
         let stale_queue_entries = stored
@@ -583,12 +606,14 @@ impl DaemonRuntime {
         *self.registry.lock().await = restored;
         *self.queue.lock().await = stored.queue;
         self.restore_heartbeat();
+        self.set_restore_phase(crate::daemon::reliability::RESTORE_PHASE_VERIFYING);
         self.verify_restored_completed_torrents().await?;
         self.restore_heartbeat();
         self.reconcile_queue().await;
         self.restore_heartbeat();
         self.reconcile_seeders().await;
         self.restore_heartbeat();
+        self.set_restore_phase(crate::daemon::reliability::RESTORE_PHASE_STARTING);
         self.persist_state().await?;
         tracing::info!(count, path = %self.state_path.as_ref().unwrap().display(), "restored daemon state");
         Ok(count)

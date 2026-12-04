@@ -370,6 +370,27 @@ transition.
   `SO_BINDTODEVICE`, while the tracker, seed, generator, and curl clients have
   no capabilities.
 
+### Large-library ownership and restoration tests
+
+- Indexed ownership validation is collision-equivalent to the old pairwise
+  check for exact, ancestor/descendant, payload/resume, and same-owner entries
+  between conflicting different-owner claims (`indexed_ownership_validation_*`).
+- The generated 3,257-torrent/22,404-file benchmark exercises the old pairwise
+  and indexed paths with the same fixture; the full startup ownership build is
+  measured separately (`ownership_bench`,
+  `benchmark_startup_ownership_validation_large_library`).
+- Large per-torrent path snapshots (22,404 files) validate without the previous
+  quadratic per-file scan.
+- RSS-only replacements skip the unchanged ownership ledger, while any storage
+  or profile change still scans and rejects conflicts. A rejected replacement
+  leaves the runtime and persisted config file unchanged.
+- A multi-thread runtime test holds a large library while issuing control reads
+  during an RSS save and during storage validation, proving independent API
+  reads stay responsive.
+- The startup gate serves HTML for `/` and `/index.html`, exposes phase/count
+  progress on `/restore-progress`, and preserves JSON 503 plus `Retry-After`
+  for API paths.
+
 ### Storage tests
 
 - Trash failure atomicity (ADR-0093): an injected persistence failure rolls the

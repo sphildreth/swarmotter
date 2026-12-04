@@ -498,6 +498,15 @@ torrent shutdown and checkpointing. Logging uses bounded background delivery.
 Persistence doctor counters report cumulative lock wait, snapshot/scan, SQLite
 write, total/maximum operation latency, errors, and serialized record bytes.
 
+Startup ownership validation is indexed by normalized payload/resume path and
+runs on the blocking pool, so 3,000+ torrent libraries do not scan every
+snapshot pair on a Tokio worker. The same indexed check runs for storage/profile
+configuration transitions; an RSS-only replacement skips it because RSS cannot
+change storage ownership. Restoration reports loading, record validation,
+ownership validation, payload verification, and starting phases through
+`/restore-progress`, and the unauthenticated index serves a small progress page
+instead of raw 503 JSON (ADR-0094).
+
 Startup readiness, verified peer completion notifications, incremental retention, and Compose recovery follow [ADR-0080](adr/0080-library-and-container-recovery.md).
 
 

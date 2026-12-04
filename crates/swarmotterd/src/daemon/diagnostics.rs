@@ -402,7 +402,39 @@ pub(super) fn validate_storage_config_transition(
             "storage.resume_dir cannot change while torrents have incomplete payload or selected-file resume state".into(),
         ));
     }
-    validate_restored_storage_ownership(torrents.iter(), next)
+    // RSS, API, logging, and other non-storage sections cannot change any
+    // torrent's complete/active/resume paths. Skip rebuilding the ownership
+    // ledger when storage and profile inputs are byte-for-byte unchanged.
+    if !storage_ownership_inputs_unchanged(previous, next) {
+        validate_restored_storage_ownership(torrents.iter(), next)?;
+    }
+    Ok(())
+}
+
+/// The only configuration sections that can change a torrent's storage
+/// ownership snapshot. Changes to RSS, API, logging, network, queue, etc. do
+/// not alter payload, partial-suffix, or resume paths.
+pub(super) fn storage_ownership_inputs_unchanged(previous: &Config, next: &Config) -> bool {
+    previous.storage == next.storage && previous.profiles == next.profiles
+}
+
+/// Run the potentially large storage transition validation on the blocking
+/// pool. The caller holds the configuration transaction lock across this
+/// await, so serialization and rollback ordering are unchanged; only the
+/// executor thread is freed.
+pub(super) async fn validate_storage_config_transition_async(
+    previous: &Config,
+    next: &Config,
+    torrents: Vec<Torrent>,
+) -> Result<Vec<Torrent>> {
+    let previous = previous.clone();
+    let next = next.clone();
+    tokio::task::spawn_blocking(move || {
+        validate_storage_config_transition(&previous, &next, &torrents)?;
+        Ok::<_, CoreError>(torrents)
+    })
+    .await
+    .map_err(|error| CoreError::Internal(format!("storage transition validation task: {error}")))?
 }
 
 pub(super) fn push_check(
@@ -774,8 +806,18 @@ pub(super) fn validate_restored_storage_ownership<'a>(
     torrents: impl IntoIterator<Item = &'a Torrent>,
     config: &Config,
 ) -> Result<()> {
+    validate_restored_storage_ownership_with_progress(torrents, config, |_| {})
+}
+
+/// Build ownership snapshots with an optional per-torrent progress callback,
+/// then validate them with the indexed cross-torrent algorithm.
+pub(super) fn validate_restored_storage_ownership_with_progress<'a>(
+    torrents: impl IntoIterator<Item = &'a Torrent>,
+    config: &Config,
+    mut progress: impl FnMut(usize),
+) -> Result<()> {
     let mut ownerships = Vec::new();
-    for torrent in torrents {
+    for (index, torrent) in torrents.into_iter().enumerate() {
         let (complete_dir, active_dir) =
             DaemonRuntime::policy_storage_paths_with_config(config, torrent);
         ownerships.push(
@@ -789,13 +831,9 @@ pub(super) fn validate_restored_storage_ownership<'a>(
                 ))
                 .path_ownership()?,
         );
+        progress(index + 1);
     }
-    for index in 0..ownerships.len() {
-        for other in ownerships.iter().skip(index + 1) {
-            ownerships[index].ensure_compatible_with(other)?;
-        }
-    }
-    Ok(())
+    swarmotter_core::storage::ensure_compatible_ownerships(&ownerships)
 }
 
 pub(super) fn unique_pathbufs<I>(paths: I) -> Vec<PathBuf>

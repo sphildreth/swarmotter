@@ -200,6 +200,11 @@ All paths in this section are under `/api/v1`, except the root `/health` alias.
 
 The root `/health` path is also available without the `/api/v1` prefix.
 
+While the library is restoring, `/` and `/index.html` serve a progress page and
+`GET /restore-progress` reports `status`, `phase`, and restoration counts.
+Other control paths keep the JSON 503 envelope and `Retry-After: 2`; `/live`
+remains available without the full API.
+
 `/stats` returns aggregate transfer counters plus a `scheduler` object for
 large-library diagnostics. Scheduler fields include managed and queued torrent
 counts, running engine counts, requested and granted download/metadata slots,

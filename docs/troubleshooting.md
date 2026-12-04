@@ -94,6 +94,14 @@ allow_ipv6 = true
 allow_ipv6 = true
 ```
 
+## Startup stays on the restoration page
+
+A large library can spend time validating ownership and verifying completed
+payloads before the API opens. The root page shows the current phase and
+counts. If the process exits instead of reaching ready, inspect the daemon log
+and run the state backup verification; do not bypass ownership validation or
+extend the watchdog threshold. See ADR-0094.
+
 ## Web UI shows `dns_not_constrained`
 
 This means strict containment was configured to validate DNS but DNS containment

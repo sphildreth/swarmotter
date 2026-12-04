@@ -11,6 +11,10 @@ date or duration estimates.
 
 ### Added
 
+- A lightweight browser restoration page and `/restore-progress` endpoint with
+  loading, record-validation, storage-ownership, payload-verification, and
+  starting phases.
+
 - Contained DNS resolution for torrent hostnames through binder-provided UDP
   and TCP sockets, with `network.dns_servers` overrides and link-DNS discovery.
 - `api.trusted_hosts` for unauthenticated LAN/reverse-proxy Host names; loopback
@@ -38,6 +42,10 @@ date or duration estimates.
 
 ### Fixed
 
+- Startup ownership validation is indexed instead of pairwise, per-torrent
+  payload validation is sorted, and both run on the blocking pool so API and
+  liveness requests remain responsive. RSS-only configuration saves skip the
+  unchanged storage ownership ledger.
 - Trash rollback no longer deletes the only remaining payload copy when a move
   or persistence rollback fails; trash metadata is fsynced and staging is
   retained for recovery.

@@ -14,7 +14,7 @@
 //! `<download_dir>/<name>/<file-relative-path>`. For a single-file torrent the
 //! relative path is empty, so the file is `<download_dir>/<name>`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -413,6 +413,54 @@ impl StoragePathOwnership {
     }
 }
 
+/// Validate cross-torrent ownership for a whole library without the quadratic
+/// pairwise scan.
+///
+/// Every payload/resume path is sorted and passed through an ancestor index.
+/// When a path is visited, each of its component ancestors is looked up in the
+/// index. If an ancestor belongs to a different torrent, the two claims
+/// overlap. Same-owner entries are deliberately ignored, so a same-owner claim
+/// sitting lexicographically between two conflicting different-owner claims
+/// cannot hide the conflict. This is exactly equivalent to the pairwise
+/// [`StoragePathOwnership::conflicts_with`] check but costs
+/// `O(paths log paths + paths × path depth)` instead of `O(ownerships² ×
+/// paths²)`.
+///
+/// Paths are expected to be normalized by [`StorageIo::path_ownership`].
+pub fn ensure_compatible_ownerships<'a>(
+    ownerships: impl IntoIterator<Item = &'a StoragePathOwnership>,
+) -> Result<()> {
+    let mut entries = Vec::new();
+    for ownership in ownerships {
+        for path in ownership
+            .payload_paths
+            .iter()
+            .chain(std::iter::once(&ownership.resume_path))
+        {
+            entries.push((path.as_path(), ownership));
+        }
+    }
+    entries.sort_by(|left, right| left.0.cmp(right.0));
+
+    let mut claimed: HashMap<PathBuf, &StoragePathOwnership> = HashMap::new();
+    for (path, ownership) in entries {
+        for ancestor in path.ancestors() {
+            if let Some(existing) = claimed.get(ancestor) {
+                if existing.key != ownership.key {
+                    return Err(CoreError::Storage(format!(
+                        "storage path ownership conflict between {} and {} under {}",
+                        ownership.key,
+                        existing.key,
+                        ownership.base_dir.display()
+                    )));
+                }
+            }
+        }
+        claimed.entry(path.to_path_buf()).or_insert(ownership);
+    }
+    Ok(())
+}
+
 impl StorageIo {
     pub fn new(meta: impl Into<Arc<TorrentMeta>>, download_dir: impl Into<PathBuf>) -> Self {
         let meta = meta.into();
@@ -531,21 +579,25 @@ impl StorageIo {
         validate_path_component(&self.meta.name)?;
         let mut payload_paths: Vec<PathBuf> = Vec::with_capacity(self.meta.files.len());
         for index in 0..self.meta.files.len() {
-            let path = normalize_lexical_path(&self.file_path(index)?);
-            if let Some(existing) = payload_paths
-                .iter()
-                .find(|existing| paths_overlap(existing, &path))
-            {
-                return Err(CoreError::Storage(format!(
-                    "overlapping payload paths owned by torrent {}: {} and {}",
-                    self.torrent_key,
-                    existing.display(),
-                    path.display()
-                )));
-            }
-            payload_paths.push(path);
+            payload_paths.push(normalize_lexical_path(&self.file_path(index)?));
         }
         payload_paths.sort();
+        // Detect duplicate/ancestor/descendant payload paths in O(n × depth)
+        // rather than comparing every file with every previous file.
+        let mut seen: HashSet<PathBuf> = HashSet::with_capacity(payload_paths.len());
+        for path in &payload_paths {
+            for ancestor in path.ancestors() {
+                if let Some(existing) = seen.get(ancestor) {
+                    return Err(CoreError::Storage(format!(
+                        "overlapping payload paths owned by torrent {}: {} and {}",
+                        self.torrent_key,
+                        existing.display(),
+                        path.display()
+                    )));
+                }
+            }
+            seen.insert(path.clone());
+        }
         let resume_path = normalize_lexical_path(&self.resume_path());
         if let Some(payload_path) = payload_paths
             .iter()

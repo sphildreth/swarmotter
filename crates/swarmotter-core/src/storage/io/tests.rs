@@ -1469,3 +1469,147 @@ async fn payload_open_rejects_symlinked_paths() {
     std::fs::remove_dir_all(root).ok();
     std::fs::remove_dir_all(outside).ok();
 }
+
+fn ownership(key: TorrentKey, payload_paths: &[&str], resume_path: &str) -> StoragePathOwnership {
+    StoragePathOwnership {
+        key,
+        base_dir: PathBuf::from("/data/downloads"),
+        payload_paths: payload_paths.iter().map(PathBuf::from).collect(),
+        resume_path: PathBuf::from(resume_path),
+    }
+}
+
+fn pairwise_ownership_err(ownerships: &[StoragePathOwnership]) -> bool {
+    for index in 0..ownerships.len() {
+        for other in ownerships.iter().skip(index + 1) {
+            if ownerships[index].conflicts_with(other) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn assert_indexed_matches_pairwise(ownerships: &[StoragePathOwnership]) {
+    let expected = pairwise_ownership_err(ownerships);
+    let actual = ensure_compatible_ownerships(ownerships).is_err();
+    assert_eq!(actual, expected, "{ownerships:#?}");
+}
+
+#[test]
+fn indexed_ownership_validation_is_pairwise_equivalent() {
+    let first = TorrentKey::v1(InfoHash::from_bytes([1u8; 20]));
+    let second = TorrentKey::v1(InfoHash::from_bytes([2u8; 20]));
+    let third = TorrentKey::v1(InfoHash::from_bytes([3u8; 20]));
+
+    let cases = vec![
+        vec![
+            ownership(first, &["/data/downloads/a"], "/data/state/a"),
+            ownership(second, &["/data/downloads/b"], "/data/state/b"),
+        ],
+        vec![
+            ownership(first, &["/data/downloads/a"], "/data/state/a"),
+            ownership(second, &["/data/downloads/a"], "/data/state/b"),
+        ],
+        vec![
+            ownership(first, &["/data/downloads/a"], "/data/state/a"),
+            ownership(second, &["/data/downloads/a/file"], "/data/state/b"),
+        ],
+        vec![
+            ownership(first, &["/data/downloads/a/file"], "/data/state/a"),
+            ownership(second, &["/data/downloads/a"], "/data/state/b"),
+        ],
+        vec![
+            ownership(first, &["/data/downloads/a"], "/data/state/a"),
+            ownership(second, &["/data/downloads/b"], "/data/downloads/a/resume"),
+        ],
+        vec![
+            // Same-owner claims between the conflicting pair. Adjacent sorted
+            // entries are both owned by `first`, so an adjacent-only scan
+            // would miss the ancestor conflict with `third`.
+            ownership(first, &["/data/downloads/a"], "/data/state/a"),
+            ownership(first, &["/data/downloads/a-b"], "/data/state/a-b"),
+            ownership(third, &["/data/downloads/a/c"], "/data/state/c"),
+        ],
+        vec![
+            ownership(first, &["/data/downloads/a"], "/data/state/a"),
+            ownership(first, &["/data/downloads/a/c"], "/data/state/ac"),
+            ownership(second, &["/data/downloads/a/c"], "/data/state/bc"),
+        ],
+    ];
+    for case in cases {
+        assert_indexed_matches_pairwise(&case);
+    }
+}
+
+#[test]
+fn indexed_ownership_validation_rejects_resume_path_collisions() {
+    let first = TorrentKey::v1(InfoHash::from_bytes([1u8; 20]));
+    let second = TorrentKey::v1(InfoHash::from_bytes([2u8; 20]));
+    let error = ensure_compatible_ownerships(&[
+        ownership(first, &["/data/downloads/a"], "/data/downloads/a/resume"),
+        ownership(second, &["/data/downloads/a/resume"], "/data/state/b"),
+    ])
+    .unwrap_err();
+    assert!(error.to_string().contains("ownership conflict"));
+}
+
+#[test]
+#[ignore = "explicit large-torrent path ownership benchmark"]
+fn benchmark_large_single_torrent_path_ownership() {
+    const FILES: usize = 22_404;
+    let names = (0..FILES)
+        .map(|index| vec![format!("file-{index}.bin")])
+        .collect::<Vec<_>>();
+    let files = names
+        .iter()
+        .map(|path| (path.clone(), 1u64))
+        .collect::<Vec<_>>();
+    let payload: &[u8] = b"x";
+    let contents = vec![payload; FILES];
+    let bytes =
+        build_multi_file_torrent("large-single-torrent", &files, &contents, 16 * 1024, None);
+    let meta = parse_torrent(&bytes).unwrap();
+    let root = unique_dir("large-ownership");
+    let started = std::time::Instant::now();
+    let ownership = StorageIo::new(meta, root.clone()).path_ownership().unwrap();
+    eprintln!(
+        "single-torrent path ownership: {} files, {:?}",
+        ownership.payload_paths.len(),
+        started.elapsed()
+    );
+    assert_eq!(ownership.payload_paths.len(), FILES);
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn large_library_ownership_index_completes_without_pairwise_scan() {
+    let mut ownerships = Vec::with_capacity(6_514);
+    for index in 0..3_257usize {
+        let mut bytes = [0u8; 20];
+        bytes[..8].copy_from_slice(&(index as u64).to_be_bytes());
+        bytes[8..16].copy_from_slice(&((index as u64).wrapping_mul(17)).to_be_bytes());
+        let key = TorrentKey::v1(InfoHash::from_bytes(bytes));
+        let base = PathBuf::from(format!("/data/downloads/{index}"));
+        let payload = (0..7)
+            .map(|file| base.join(format!("torrent/file-{file}.bin")))
+            .collect::<Vec<_>>();
+        let resume = PathBuf::from(format!("/data/state/{index}.resume"));
+        for suffix in [None, Some(".part")] {
+            let mut paths = payload.clone();
+            if let Some(suffix) = suffix {
+                for path in &mut paths {
+                    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                    path.set_file_name(format!("{name}{suffix}"));
+                }
+            }
+            ownerships.push(StoragePathOwnership {
+                key,
+                base_dir: base.clone(),
+                payload_paths: paths,
+                resume_path: resume.clone(),
+            });
+        }
+    }
+    ensure_compatible_ownerships(&ownerships).unwrap();
+}

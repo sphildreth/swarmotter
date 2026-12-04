@@ -29,6 +29,15 @@ The header includes **Pause all** / **Resume all**. The master switch stops
 every downloader, metadata fetch, seeder, DHT lookup, and inbound listener,
 survives restart, and does not change per-torrent pause reasons.
 
+## Startup restoration
+
+While the daemon is restoring durable state, the root URL serves a small
+progress page instead of the application shell. It reports the current phase
+(loading, record validation, storage-ownership validation, payload
+verification, or starting) and available counts. The page reloads when
+`/restore-progress` reports ready; API clients continue to receive the JSON
+`503` restoration envelope with `Retry-After: 2`.
+
 ## Workspaces
 
 Torrents opens at the root URL. Use the header to switch between Torrents, Add, Network, Settings, Watch and Logs. The health button opens Doctor. The transfer strip follows the library-wide statistics and the current network policy on every view. The rate charts collect history while this browser is open. An em dash marks an unavailable observation. At smaller widths use **Sections** and **Inspector** to open the side panes. Escape closes an open pane.

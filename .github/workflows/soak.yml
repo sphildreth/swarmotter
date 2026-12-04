@@ -21,3 +21,7 @@ jobs:
         run: cargo test --locked -p swarmotter-api --test scale_harness -- --ignored
       - name: Large-metadata persistence profile
         run: cargo test --locked -p swarmotterd --lib persistence_large_metadata_profile -- --ignored --test-threads=1
+      - name: Large-library ownership index benchmark
+        run: cargo test --locked -p swarmotter-core --test ownership_bench benchmark_indexed_ownership_scan -- --ignored --nocapture
+      - name: Large-library startup ownership benchmark
+        run: cargo test --locked -p swarmotterd --lib benchmark_startup_ownership_validation_large_library -- --ignored --nocapture

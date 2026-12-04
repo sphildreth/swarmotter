@@ -144,3 +144,4 @@ audit.
 | Contained DNS, Host validation, and probe caching | `ContainedBinder::resolve_host`, `browser_origin_guard`, cached binder evaluation | `net::dns` tests, `origin_matrix` Host cases, binder probe-cache/source-pinning tests | ADR-0091, `design/vpn-network-containment.md` |
 | Inbound peer ceilings and uTP backpressure | seeder listener and `UtpStream` | seeder block-limit test, uTP delayed-sink test, uTP congestion tests | ADR-0092 |
 | Trash/reset durability | trash apply/restore and reset | `daemon::tests::trash::*`, reset pause-preservation test | ADR-0093 |
+| Large-library startup/RSS-save responsiveness | indexed storage ownership validation, blocking-pool transition, restoration gate | `ownership_bench`, `benchmark_startup_ownership_validation_large_library`, RSS/storage responsiveness tests, restoration gate test | ADR-0094 |

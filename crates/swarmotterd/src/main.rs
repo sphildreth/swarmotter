@@ -241,6 +241,7 @@ async fn run() -> Result<()> {
         "autopilot"
     });
 
+    runtime.mark_restore_ready();
     ready.store(true, std::sync::atomic::Ordering::Release);
     let mut server_done = false;
     let failure = tokio::select! {
@@ -363,13 +364,49 @@ async fn guard_restoring_library(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    use axum::http::{Method, StatusCode};
+    use axum::http::{header, Method, StatusCode};
     use axum::response::IntoResponse;
+
+    let path = request.uri().path();
+    // The restoration page polls this lightweight endpoint. It stays
+    // available after readiness so the page can detect the transition even if
+    // a request raced the readiness flag.
+    if path == "/restore-progress" && request.method() == Method::GET {
+        let is_ready = ready.load(std::sync::atomic::Ordering::Acquire);
+        let (checked, total, pieces_checked) = runtime.restore_verification_progress();
+        let body = serde_json::json!({
+            "status": if is_ready { "ready" } else { "restoring" },
+            "phase": if is_ready { "ready" } else { runtime.restore_phase() },
+            "checked": checked,
+            "total": total,
+            "pieces_checked": pieces_checked,
+        });
+        let mut response = (
+            if is_ready {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            },
+            axum::Json(body),
+        )
+            .into_response();
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        if !is_ready {
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("2"),
+            );
+        }
+        return response;
+    }
 
     if ready.load(std::sync::atomic::Ordering::Acquire) {
         return next.run(request).await;
     }
-    if request.uri().path() == "/live" && request.method() == Method::GET {
+    if path == "/live" && request.method() == Method::GET {
         return if runtime.restore_live() {
             StatusCode::OK
         } else {
@@ -377,11 +414,83 @@ async fn guard_restoring_library(
         }
         .into_response();
     }
+    if matches!(path, "/" | "/index.html") && request.method() == Method::GET {
+        return restoration_page().into_response();
+    }
     let (checked, total, pieces_checked) = runtime.restore_verification_progress();
-    (StatusCode::SERVICE_UNAVAILABLE, [("retry-after","2")], axum::Json(serde_json::json!({
-        "success":false,"data":{"status":"restoring","checked":checked,"total":total,"pieces_checked":pieces_checked},
-        "error":{"message":"Library restoration in progress"}
-    }))).into_response()
+    let mut response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(serde_json::json!({
+            "success":false,
+            "data":{
+                "status":"restoring",
+                "phase":runtime.restore_phase(),
+                "checked":checked,
+                "total":total,
+                "pieces_checked":pieces_checked
+            },
+            "error":{"message":"Library restoration in progress"}
+        })),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        axum::http::HeaderValue::from_static("2"),
+    );
+    response
+}
+
+fn restoration_page() -> axum::response::Response {
+    use axum::http::{header, StatusCode};
+    use axum::response::IntoResponse;
+    const PAGE: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SwarmOtter is starting</title>
+<style>
+:root{color-scheme:dark}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#10151c;color:#e7edf5;font:16px/1.5 system-ui,sans-serif}main{width:min(34rem,calc(100% - 3rem));padding:2rem;border:1px solid #2a3544;border-radius:14px;background:#171f2a}h1{margin:0 0 .5rem;font-size:1.35rem}p{margin:.5rem 0;color:#b6c2d2}progress{width:100%;height:.7rem;margin:1rem 0;accent-color:#58a6ff}.phase{color:#e7edf5;font-weight:600}.detail{font-variant-numeric:tabular-nums}.muted{font-size:.9rem}</style>
+</head>
+<body><main>
+<h1>SwarmOtter is starting</h1>
+<p id="phase" class="phase">Loading durable library state…</p>
+<progress id="progress" max="1" value="0" hidden></progress>
+<p id="detail" class="detail"></p>
+<p class="muted">This page refreshes automatically when the daemon is ready. The control API remains unavailable until restoration completes.</p>
+</main>
+<script>
+const labels={loading:"Loading durable library state",restoring:"Validating library records",ownership:"Validating storage ownership",verifying:"Verifying completed payloads",starting:"Starting services",ready:"Ready"};
+const phase=document.getElementById("phase"),bar=document.getElementById("progress"),detail=document.getElementById("detail");
+let failures=0;
+async function poll(){
+  try{
+    const response=await fetch("/restore-progress",{cache:"no-store"});
+    if(!response.ok && response.status!==503){failures++;if(failures>3)location.reload();return;}
+    const p=await response.json();failures=0;
+    if(p.status==="ready"){phase.textContent="Ready — reloading…";location.reload();return;}
+    phase.textContent=labels[p.phase]||"Restoring library";
+    if(Number(p.total)>0){bar.hidden=false;bar.max=Number(p.total);bar.value=Math.min(Number(p.checked),Number(p.total));detail.textContent=`${p.checked} of ${p.total}${p.phase==="verifying"&&Number(p.pieces_checked)>0?` · ${p.pieces_checked} pieces verified`:""}`;}else{bar.hidden=true;detail.textContent="";}
+  }catch(_){failures++;if(failures>3)location.reload();}
+  setTimeout(poll,1000);
+}
+poll();
+</script>
+</body></html>"#;
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::RETRY_AFTER, "2"),
+            (header::CACHE_CONTROL, "no-store"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
+            ),
+        ],
+        PAGE,
+    )
+        .into_response()
 }
 
 fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = std::io::Result<()>>> {
@@ -482,5 +591,105 @@ mod tests {
         assert!(run_offline_state_maintenance(&args).unwrap());
         assert!(state_file.is_file());
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod restoring_page_tests {
+    use super::*;
+    use axum::{body::Body, http::Request, routing::get, Router};
+    use tower::ServiceExt;
+
+    fn test_runtime() -> Arc<daemon::DaemonRuntime> {
+        Arc::new(daemon::DaemonRuntime::new(
+            Config::default(),
+            swarmotter_core::models::network::NetworkHealth::blocked(
+                swarmotter_core::models::network::NetworkContainmentMode::Disabled,
+                swarmotter_core::models::network::NetworkContainmentStatus::Disabled,
+                "disabled",
+            ),
+        ))
+    }
+
+    #[tokio::test]
+    async fn restoration_gate_serves_html_index_progress_and_json_api_errors() {
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let runtime = test_runtime();
+        let app = Router::new()
+            .route("/", get(|| async { "ready-ui" }))
+            .route("/api/v1/stats", get(|| async { "stats" }))
+            .layer(axum::middleware::from_fn(move |request, next| {
+                guard_restoring_library(ready.clone(), runtime.clone(), request, next)
+            }));
+
+        let page = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(page.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            page.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Some("2")
+        );
+        assert!(page
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/html")));
+        let body = axum::body::to_bytes(page.into_body(), 128 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("Validating storage ownership"), "{body}");
+        assert!(body.contains("/restore-progress"), "{body}");
+
+        let progress = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/restore-progress")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            progress.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let body = axum::body::to_bytes(progress.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["status"], "restoring");
+        assert!(json["phase"].is_string());
+
+        let api = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(api.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            api.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Some("2")
+        );
+        let body = axum::body::to_bytes(api.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["success"], false);
+        assert_eq!(json["error"]["message"], "Library restoration in progress");
+        assert!(json["data"]["phase"].is_string());
     }
 }

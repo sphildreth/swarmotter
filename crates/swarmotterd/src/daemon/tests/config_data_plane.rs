@@ -458,3 +458,235 @@ async fn socks5_network_diagnostics_are_auditable_without_proxy_secrets() {
     assert!(!serialized.contains("proxy.example"));
     assert!(!serialized.contains("proxy-secret"));
 }
+
+#[test]
+fn rss_only_replacements_skip_unchanged_storage_ownership_validation() {
+    let first_bytes = swarmotter_core::meta::build_single_file_torrent(
+        "rss-only-storage.bin",
+        b"rss only storage payload",
+        8,
+        None,
+        false,
+    );
+    let second_bytes = swarmotter_core::meta::build_single_file_torrent(
+        "rss-only-storage.bin",
+        b"different payload under the same path",
+        8,
+        None,
+        false,
+    );
+    let first = Torrent::new(
+        swarmotter_core::meta::parse_torrent(&first_bytes).unwrap(),
+        1,
+    );
+    let second = Torrent::new(
+        swarmotter_core::meta::parse_torrent(&second_bytes).unwrap(),
+        2,
+    );
+    let previous = Config::default();
+    let mut rss_only = previous.clone();
+    rss_only.rss.max_feed_bytes = rss_only.rss.max_feed_bytes.saturating_add(1);
+
+    assert!(storage_ownership_inputs_unchanged(&previous, &rss_only));
+    // These two records deliberately collide on storage if a scan runs. RSS
+    // cannot change either path set, so the fast path is safe and returns Ok;
+    // startup and every storage/profile-changing replacement still scan.
+    assert!(validate_storage_config_transition(
+        &previous,
+        &rss_only,
+        &[first.clone(), second.clone()]
+    )
+    .is_ok());
+
+    let mut storage_changed = previous.clone();
+    storage_changed.storage.minimum_free_space_bytes = storage_changed
+        .storage
+        .minimum_free_space_bytes
+        .saturating_add(1);
+    assert!(!storage_ownership_inputs_unchanged(
+        &previous,
+        &storage_changed
+    ));
+    assert!(
+        validate_storage_config_transition(&previous, &storage_changed, &[first, second]).is_err()
+    );
+}
+
+async fn large_library_runtime(
+    count: usize,
+    label: &str,
+) -> (std::sync::Arc<DaemonRuntime>, PathBuf) {
+    let root = unique_dir(label);
+    let mut cfg = Config::default();
+    cfg.network.mode = NetworkContainmentMode::Disabled;
+    cfg.queue.auto_start = false;
+    cfg.storage.download_dir = Some(root.join("downloads").display().to_string());
+    cfg.storage.incomplete_dir = Some(root.join("incomplete").display().to_string());
+    let runtime = std::sync::Arc::new(DaemonRuntime::new(cfg, disabled_health()));
+    let mut registry = runtime.registry.lock().await;
+    for index in 0..count {
+        let name = format!("{label}-{index}.bin");
+        let bytes = swarmotter_core::meta::build_single_file_torrent(
+            &name,
+            name.as_bytes(),
+            16 * 1024,
+            None,
+            false,
+        );
+        let meta = swarmotter_core::meta::parse_torrent(&bytes).unwrap();
+        registry.add(Torrent::new(meta, index as u64)).unwrap();
+    }
+    drop(registry);
+    (runtime, root)
+}
+
+fn rss_subscription() -> swarmotter_core::rss::RssSubscription {
+    swarmotter_core::rss::RssSubscription {
+        id: "responsiveness".into(),
+        name: "Responsiveness feed".into(),
+        url: "https://feeds.example/rss".into(),
+        enabled: true,
+        poll_interval_seconds: 900,
+        profile: None,
+        start_behavior: Default::default(),
+        import_mode: Default::default(),
+        rules: Default::default(),
+        labels: Vec::new(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rss_save_with_large_library_keeps_control_requests_responsive() {
+    let (runtime, root) = large_library_runtime(3_257, "rss-save-large").await;
+    let save_runtime = runtime.clone();
+    let save = tokio::spawn(async move {
+        DaemonOps::rss_upsert_subscription(&*save_runtime, rss_subscription(), None).await
+    });
+    let mut max_read = std::time::Duration::ZERO;
+    while !save.is_finished() {
+        let started = std::time::Instant::now();
+        let _ = runtime.get_config().await;
+        assert!(runtime.application_live().await);
+        max_read = max_read.max(started.elapsed());
+        tokio::task::yield_now().await;
+    }
+    let saved = save.await.unwrap().unwrap();
+    assert_eq!(saved.id, "responsiveness");
+    assert!(
+        max_read < std::time::Duration::from_millis(500),
+        "control read stalled for {max_read:?} during RSS save"
+    );
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn storage_validation_with_large_library_keeps_control_requests_responsive() {
+    let (runtime, root) = large_library_runtime(3_257, "storage-save-large").await;
+    let mut next = runtime.get_config().await;
+    next.storage.minimum_free_space_bytes = next.storage.minimum_free_space_bytes.saturating_add(1);
+    let replace_runtime = runtime.clone();
+    let replace = tokio::spawn(async move { replace_runtime.replace_config(next).await });
+    let mut max_read = std::time::Duration::ZERO;
+    while !replace.is_finished() {
+        let started = std::time::Instant::now();
+        let _ = runtime.get_config().await;
+        assert!(runtime.application_live().await);
+        max_read = max_read.max(started.elapsed());
+        tokio::task::yield_now().await;
+    }
+    replace.await.unwrap().unwrap();
+    assert!(
+        max_read < std::time::Duration::from_millis(500),
+        "control read stalled for {max_read:?} during storage validation"
+    );
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn rejected_storage_replacement_preserves_runtime_and_persisted_config() {
+    let root = unique_dir("rejected-storage-replacement");
+    let config_path = root.join("swarmotter.toml");
+    let first_bytes = swarmotter_core::meta::build_single_file_torrent(
+        "rejected-storage.bin",
+        b"first rejected storage payload",
+        16,
+        None,
+        false,
+    );
+    let second_bytes = swarmotter_core::meta::build_single_file_torrent(
+        "rejected-storage.bin",
+        b"second rejected storage payload",
+        16,
+        None,
+        false,
+    );
+    let mut cfg = Config::default();
+    cfg.network.mode = NetworkContainmentMode::Disabled;
+    cfg.storage.download_dir = Some(root.join("downloads").display().to_string());
+    cfg.storage.incomplete_dir = Some(root.join("incomplete").display().to_string());
+    std::fs::write(&config_path, cfg.to_toml_string().unwrap()).unwrap();
+    let runtime = std::sync::Arc::new(DaemonRuntime::with_paths_broker_and_state(
+        cfg.clone(),
+        disabled_health(),
+        Some(config_path.clone()),
+        None,
+        None,
+        EventBroker::default(),
+    ));
+    {
+        let mut registry = runtime.registry.lock().await;
+        registry
+            .add(Torrent::new(
+                swarmotter_core::meta::parse_torrent(&first_bytes).unwrap(),
+                1,
+            ))
+            .unwrap();
+        registry
+            .add(Torrent::new(
+                swarmotter_core::meta::parse_torrent(&second_bytes).unwrap(),
+                2,
+            ))
+            .unwrap();
+    }
+    let persisted_before = std::fs::read(&config_path).unwrap();
+    let mut replacement = cfg.clone();
+    replacement.storage.minimum_free_space_bytes = replacement
+        .storage
+        .minimum_free_space_bytes
+        .saturating_add(1);
+    assert!(runtime.replace_config(replacement).await.is_err());
+    assert_eq!(
+        runtime.get_config().await.storage,
+        cfg.storage,
+        "rejected replacement changed the runtime storage configuration"
+    );
+    assert_eq!(
+        std::fs::read(&config_path).unwrap(),
+        persisted_before,
+        "rejected replacement changed the persisted configuration"
+    );
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+#[ignore = "explicit large-library startup ownership benchmark"]
+async fn benchmark_startup_ownership_validation_large_library() {
+    let (runtime, root) = large_library_runtime(3_257, "startup-ownership-bench").await;
+    let config = runtime.get_config().await;
+    let torrents = runtime
+        .registry
+        .lock()
+        .await
+        .torrents
+        .values()
+        .cloned()
+        .collect::<Vec<_>>();
+    let started = std::time::Instant::now();
+    validate_restored_storage_ownership(torrents.iter(), &config).unwrap();
+    eprintln!(
+        "startup ownership validation: {} torrents, {:?}",
+        torrents.len(),
+        started.elapsed()
+    );
+    std::fs::remove_dir_all(root).ok();
+}

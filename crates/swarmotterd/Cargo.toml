@@ -38,3 +38,4 @@ rusqlite = { workspace = true }
 [dev-dependencies]
 swarmotter-core = { path = "../swarmotter-core", features = ["test-binder"] }
 tokio = { workspace = true, features = ["test-util"] }
+tower = { workspace = true, features = ["util"] }

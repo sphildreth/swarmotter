@@ -500,4 +500,9 @@ contains no torrent data. VPN unavailability alone does not fail liveness.
 WebSocket subscriptions close when daemon shutdown begins. Authenticated doctor
 checks include logging delivery counters and persistence performance counters.
 
-During startup the listener serves liveness and aggregate restoration progress. Normal routes become available after durable state restoration (ADR-0080).
+During startup the listener serves liveness and aggregate restoration progress.
+`GET /` and `/index.html` serve a self-contained progress page; every other
+non-liveness path keeps the JSON 503 envelope with `Retry-After: 2`.
+`GET /restore-progress` returns `status`, `phase` (`loading`, `restoring`,
+`ownership`, `verifying`, `starting`, `ready`), and available counts. Normal
+routes become available after durable state restoration (ADR-0080, ADR-0094).

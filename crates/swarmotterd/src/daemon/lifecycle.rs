@@ -1701,7 +1701,7 @@ impl DaemonOps for DaemonRuntime {
         let legacy_policy_migration =
             Self::prepare_legacy_policy_snapshot_migration(&previous, &next, &mut torrents);
         validate_explicit_profile_assignments(&next, &torrents)?;
-        validate_storage_config_transition(&previous, &next, &torrents)?;
+        let torrents = validate_storage_config_transition_async(&previous, &next, torrents).await?;
         // A profile or label-map edit is a live encryption-policy update only
         // for torrents whose resolved value changes. The global mode remains
         // a full data-plane reconfiguration below, so do not rebuild those
