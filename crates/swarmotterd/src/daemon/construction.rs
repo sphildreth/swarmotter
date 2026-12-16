@@ -186,6 +186,7 @@ impl DaemonRuntime {
             engine_retry_after: Arc::new(RwLock::new(HashMap::new())),
             autopilot_decisions: Arc::new(RwLock::new(HashMap::new())),
             autopilot_last_action: Arc::new(RwLock::new(HashMap::new())),
+            autopilot_release_attempts: Arc::new(RwLock::new(HashMap::new())),
             dht_runner: Arc::new(Mutex::new(None)),
             queue_reconcile: Arc::new(Mutex::new(QueueReconcileState::default())),
             event_broker,

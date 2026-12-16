@@ -605,8 +605,12 @@ pub(super) fn is_retryable_magnet_metadata_discovery_error(error: &CoreError) ->
     let CoreError::Internal(message) = error else {
         return false;
     };
+    // Discovery already performed bounded rounds, so the engine exiting with
+    // this message means no peer supplied metadata yet. Candidate transport
+    // failures (uTP no SYN-ACK, timeouts, handshake errors) are transient just
+    // like an empty peer response; terminal failure here strands a magnet until
+    // an operator resumes it manually.
     message.contains("magnet metadata fetch failed after discovery retries")
-        && message.contains("magnet metadata fetch: no peers discovered")
 }
 
 pub(super) fn strip_ansi_controls(input: &str) -> String {

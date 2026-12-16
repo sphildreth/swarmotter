@@ -1245,6 +1245,9 @@ impl DaemonRuntime {
                                 // downloading.
                                 t.state = TorrentState::Downloading;
                             }
+                            if terminal_tracker_error.is_none() && !metadata_preview_committed {
+                                t.error = None;
+                            }
                             if t.state != previous_state {
                                 changed_state = Some(t.state);
                             }
@@ -1363,7 +1366,13 @@ impl DaemonRuntime {
         {
             let mut reg = self.registry.lock().await;
             if let Some(t) = reg.get_mut(&hash) {
-                if t.state == TorrentState::Queued || t.state == TorrentState::NetworkBlocked {
+                if matches!(
+                    t.state,
+                    TorrentState::Queued
+                        | TorrentState::NetworkBlocked
+                        | TorrentState::Downloading
+                        | TorrentState::DownloadingMetadata
+                ) {
                     t.containment_recovery_intent = None;
                     t.state = if needs_metadata {
                         TorrentState::DownloadingMetadata

@@ -511,6 +511,7 @@ async fn autopilot_act_mode_releases_stalled_active_queue_slot() {
     let queued_hash = TorrentKey::v1(queued_meta.info_hash);
     let mut stalled = Torrent::new(stalled_meta.clone(), 1);
     stalled.state = TorrentState::Downloading;
+    stalled.error = Some("previous transient error".into());
     runtime.registry.lock().await.add(stalled).unwrap();
     runtime
         .registry
@@ -596,6 +597,17 @@ async fn autopilot_act_mode_releases_stalled_active_queue_slot() {
             .state,
         TorrentState::Queued
     );
+    assert_eq!(
+        runtime
+            .registry
+            .lock()
+            .await
+            .get(&stalled_hash)
+            .unwrap()
+            .error,
+        None,
+        "autopilot queue release must not persist a transient error message"
+    );
     assert_eq!(runtime.queue.lock().await.position(&queued_hash), Some(1));
     assert_eq!(runtime.queue.lock().await.position(&stalled_hash), Some(2));
     assert!(runtime
@@ -605,6 +617,110 @@ async fn autopilot_act_mode_releases_stalled_active_queue_slot() {
         .get(&stalled_hash)
         .is_some_and(|retry_at| *retry_at > Instant::now()));
     assert_eq!(runtime.desired_download_hashes().await, vec![queued_hash]);
+}
+
+#[tokio::test]
+async fn autopilot_act_mode_keeps_active_torrent_when_slots_are_unsaturated() {
+    let mut cfg = Config::default();
+    cfg.autopilot.mode = AutopilotMode::Act;
+    cfg.queue.max_active_downloads = 4;
+    let health = NetworkHealth::blocked(
+        NetworkContainmentMode::Disabled,
+        swarmotter_core::models::network::NetworkContainmentStatus::Disabled,
+        "disabled",
+    );
+    let runtime = DaemonRuntime::new(cfg, health);
+    let stalled_bytes = swarmotter_core::meta::build_single_file_torrent(
+        "autopilot-unsaturated.bin",
+        b"stalled payload",
+        8,
+        None,
+        false,
+    );
+    let queued_bytes = swarmotter_core::meta::build_single_file_torrent(
+        "autopilot-unsaturated-queued.bin",
+        b"queued payload",
+        8,
+        None,
+        false,
+    );
+    let stalled_meta = swarmotter_core::meta::parse_torrent(&stalled_bytes).unwrap();
+    let queued_meta = swarmotter_core::meta::parse_torrent(&queued_bytes).unwrap();
+    let stalled_hash = TorrentKey::v1(stalled_meta.info_hash);
+    let queued_hash = TorrentKey::v1(queued_meta.info_hash);
+    let mut stalled = Torrent::new(stalled_meta.clone(), 1);
+    stalled.state = TorrentState::Downloading;
+    runtime.registry.lock().await.add(stalled).unwrap();
+    runtime
+        .registry
+        .lock()
+        .await
+        .add(Torrent::new(queued_meta, 2))
+        .unwrap();
+    {
+        let mut queue = runtime.queue.lock().await;
+        queue.add(stalled_hash);
+        queue.add(queued_hash);
+    }
+    let stalled_since = Instant::now() - Duration::from_secs(45);
+    runtime.engine_states.write().await.insert(
+        stalled_hash,
+        Arc::new(Mutex::new(EngineState {
+            piece_count: stalled_meta.piece_count(),
+            total_length: stalled_meta.total_length,
+            tracker_ok: false,
+            dht_discovery_ok: false,
+            pex_discovery_ok: false,
+            peer_scheduler: PeerSchedulerDiagnostics {
+                peer_worker_limit: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        })),
+    );
+    runtime.rate_samples.write().await.insert(
+        stalled_hash,
+        RateSample {
+            downloaded: 0,
+            uploaded: 0,
+            rate_down: 0,
+            rate_up: 0,
+            last_download_at: None,
+            last_upload_at: None,
+            no_download_since: Some(stalled_since),
+            at: stalled_since,
+            peak_rate_down: 0,
+            peak_rate_up: 0,
+        },
+    );
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    runtime.engine_cmds.lock().await.insert(stalled_hash, tx);
+    runtime.engine_handles.write().await.insert(
+        stalled_hash,
+        tokio::spawn(async {
+            std::future::pending::<()>().await;
+        }),
+    );
+    runtime.queue_reconcile.lock().await.scheduled = true;
+
+    runtime.refresh_autopilot_decisions(true).await;
+
+    let torrent = runtime
+        .registry
+        .lock()
+        .await
+        .get(&stalled_hash)
+        .cloned()
+        .unwrap();
+    assert_eq!(torrent.state, TorrentState::Downloading);
+    assert_eq!(torrent.error, None);
+    assert!(runtime
+        .engine_retry_after
+        .read()
+        .await
+        .get(&stalled_hash)
+        .is_none());
+    runtime.force_stop_engine(&stalled_hash).await;
 }
 
 #[tokio::test]

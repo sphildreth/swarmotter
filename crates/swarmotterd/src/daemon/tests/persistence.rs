@@ -1488,6 +1488,61 @@ async fn move_and_rename_update_payload_and_registry_paths() {
 }
 
 #[tokio::test]
+async fn move_data_recovers_completed_payload_left_in_active_root() {
+    let root = unique_dir("move-completed-active");
+    let active_root = root.join("active");
+    let missing_complete = root.join("missing-complete");
+    let recovered = root.join("recovered");
+    let mut cfg = Config::default();
+    cfg.storage.download_dir = Some(missing_complete.display().to_string());
+    cfg.storage.incomplete_dir = Some(active_root.display().to_string());
+    cfg.network.mode = NetworkContainmentMode::Disabled;
+    let health = NetworkHealth::blocked(
+        NetworkContainmentMode::Disabled,
+        swarmotter_core::models::network::NetworkContainmentStatus::Disabled,
+        "disabled",
+    );
+    let runtime = DaemonRuntime::new(cfg, health);
+    let payload = b"completed payload stranded in active root";
+    let bytes =
+        swarmotter_core::meta::build_single_file_torrent("stranded.bin", payload, 8, None, false);
+    let meta = swarmotter_core::meta::parse_torrent(&bytes).unwrap();
+    let hash = runtime
+        .add_torrent_file_with_options(bytes, AddTorrentOptions::new(None, true))
+        .await
+        .unwrap();
+    tokio::fs::create_dir_all(&active_root).await.unwrap();
+    tokio::fs::write(active_root.join("stranded.bin"), payload)
+        .await
+        .unwrap();
+    {
+        let mut registry = runtime.registry.lock().await;
+        let torrent = registry.get_mut(&hash).unwrap();
+        for piece in 0..meta.piece_count() {
+            torrent.progress.have_piece(piece);
+        }
+        torrent.state = TorrentState::Error;
+        torrent.error = Some("io error: Permission denied (os error 13)".into());
+    }
+
+    runtime
+        .move_data(&hash, recovered.display().to_string())
+        .await
+        .unwrap();
+
+    assert!(!active_root.join("stranded.bin").exists());
+    assert_eq!(
+        tokio::fs::read(recovered.join("stranded.bin"))
+            .await
+            .unwrap(),
+        payload
+    );
+    let torrent = runtime.registry.lock().await.get(&hash).cloned().unwrap();
+    assert_eq!(torrent.download_dir.as_deref(), recovered.to_str());
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
 async fn concurrent_config_replacements_leave_runtime_and_disk_consistent() {
     let root = unique_dir("config-replacement");
     let config_path = root.join("swarmotter.toml");

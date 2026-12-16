@@ -14,7 +14,6 @@ date or duration estimates.
 - A lightweight browser restoration page and `/restore-progress` endpoint with
   loading, record-validation, storage-ownership, payload-verification, and
   starting phases.
-
 - Contained DNS resolution for torrent hostnames through binder-provided UDP
   and TCP sockets, with `network.dns_servers` overrides and link-DNS discovery.
 - `api.trusted_hosts` for unauthenticated LAN/reverse-proxy Host names; loopback
@@ -47,6 +46,15 @@ date or duration estimates.
 
 ### Fixed
 
+- Completed payloads left in the active directory after a failed completion
+  move are now recovered from the actual payload root by `move` and `recheck`,
+  instead of assuming the completed directory contains them.
+- Transient magnet metadata candidate failures (uTP no SYN-ACK, timeouts,
+  handshake failures) are retried with backoff instead of becoming terminal
+  errors.
+- Autopilot queue-slot release now requires actual slot saturation and a
+  waiting queued replacement, backs off exponentially, and clears transient
+  error text; engine start and successful progress also clear stale errors.
 - Startup ownership validation is indexed instead of pairwise, per-torrent
   payload validation is sorted, and both run on the blocking pool so API and
   liveness requests remain responsive. RSS-only configuration saves skip the

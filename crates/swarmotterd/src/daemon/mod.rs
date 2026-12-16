@@ -374,6 +374,7 @@ pub struct DaemonRuntime {
     engine_retry_after: Arc<RwLock<HashMap<TorrentKey, Instant>>>,
     autopilot_decisions: Arc<RwLock<HashMap<TorrentKey, AutopilotDecision>>>,
     autopilot_last_action: Arc<RwLock<HashMap<TorrentKey, Instant>>>,
+    autopilot_release_attempts: Arc<RwLock<HashMap<TorrentKey, u32>>>,
     // When holding both guards, acquire registry before queue (ADR-0077).
     queue: Arc<Mutex<QueueState<TorrentKey>>>,
     dht_runner: Arc<Mutex<Option<Arc<crate::dht::DhtRunner>>>>,

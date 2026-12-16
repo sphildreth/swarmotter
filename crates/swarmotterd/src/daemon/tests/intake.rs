@@ -520,6 +520,65 @@ async fn retryable_magnet_metadata_no_peers_stays_queued_after_progress_reconcil
 }
 
 #[tokio::test]
+async fn transient_magnet_metadata_candidate_failure_is_retried() {
+    let cfg = Config::default();
+    let health = NetworkHealth::blocked(
+        NetworkContainmentMode::Disabled,
+        swarmotter_core::models::network::NetworkContainmentStatus::Disabled,
+        "disabled",
+    );
+    let runtime = DaemonRuntime::new(cfg, health);
+    let placeholder_bytes = swarmotter_core::meta::build_single_file_torrent(
+        "magnet placeholder transient",
+        b"placeholder",
+        8,
+        None,
+        false,
+    );
+    let placeholder_meta = swarmotter_core::meta::parse_torrent(&placeholder_bytes).unwrap();
+    let magnet_info_hash =
+        swarmotter_core::hash::InfoHash::from_hex("e3a1b4c66d842ee9a6f71f7dcde9658e71a5e6a5")
+            .unwrap();
+    let hash = TorrentKey::v1(magnet_info_hash);
+    let piece_count = placeholder_meta.piece_count();
+    let total_length = placeholder_meta.total_length;
+    let mut torrent = Torrent::new(placeholder_meta, 1);
+    torrent.state = TorrentState::DownloadingMetadata;
+    torrent.needs_metadata = true;
+    set_test_v1_magnet_identity(&mut torrent, hash);
+    runtime.registry.lock().await.add(torrent).unwrap();
+    runtime.queue.lock().await.add(hash);
+    runtime.engine_states.write().await.insert(
+        hash,
+        Arc::new(Mutex::new(EngineState {
+            piece_count,
+            total_length,
+            ..Default::default()
+        })),
+    );
+
+    let retry = runtime
+        .handle_engine_task_error(
+            hash,
+            true,
+            CoreError::Internal(
+                "magnet metadata fetch failed after discovery retries: internal error: metadata fetch failed from all candidates: PeerAddr { ip: 192.0.2.1, port: 6881 }: internal error: uTP connect: no SYN-ACK from peer"
+                    .into(),
+            ),
+        )
+        .await;
+
+    assert!(retry);
+    let reg = runtime.registry.lock().await;
+    let torrent = reg.get(&hash).unwrap();
+    assert_eq!(torrent.state, TorrentState::Queued);
+    assert_eq!(
+        torrent.error.as_deref(),
+        Some(MAGNET_METADATA_NO_PEERS_RETRY_MESSAGE)
+    );
+}
+
+#[tokio::test]
 async fn storage_root_declared_byte_control_defers_only_the_over_budget_queue_entry() {
     let root = unique_dir("storage-root-admission");
     let mut cfg = Config::default();
