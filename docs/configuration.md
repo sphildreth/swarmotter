@@ -338,6 +338,7 @@ exposed through the compatibility surface.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `false` | Enable the optional Transmission RPC compatibility endpoint at `/transmission/rpc`. |
+| `allow_download_dir_override` | `false` | Allow Transmission `torrent-add`, `torrent-set`, `torrent-set-location`, and `session-set` directory fields to set or move payload locations. When false, server-configured storage directories are used and client directory fields are ignored. |
 
 When enabled, SwarmOtter maps compatible requests to existing daemon operations.
 Auth mapping follows `api.require_auth`: when auth is required, Transmission
@@ -346,7 +347,8 @@ significant.
 
 The adapter supports common Transmission session, torrent lifecycle, queue, and
 helper calls, including mutating calls such as `torrent-remove`, `torrent-set`,
-`torrent-set-location`, and `torrent-rename-path`. `torrent-remove` maps
+`torrent-set-location`, and `torrent-rename-path` (directory fields are ignored
+unless `allow_download_dir_override = true`). `torrent-remove` maps
 `delete-local-data` / `delete_local_data` to SwarmOtter's native delete-data
 behavior, so clients using that flag can delete payload data.
 
@@ -356,6 +358,15 @@ behavior, so clients using that flag can delete payload data.
 - base64-encoded metainfo (`metainfo`)
 
 Remote HTTP/HTTPS URLs for torrent metadata are rejected by this adapter.
+
+Server-configured storage directories are authoritative by default.
+`torrent-add` ignores client-supplied `download_dir` / `download-dir` fields,
+`session-set` ignores `download_dir`, and `torrent-set` /
+`torrent-set-location` ignore `location`. Set
+`compatibility.transmission.allow_download_dir_override = true` to honor those
+fields. Session-level directory changes follow normal native configuration
+validation, including the rule that global storage paths cannot change while
+torrents depend on them.
 
 ### `[storage]`
 

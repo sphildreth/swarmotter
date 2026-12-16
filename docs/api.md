@@ -1159,6 +1159,16 @@ delete-data option.
 `torrent-add` accepts magnet links via `filename` and base64 torrent metadata
 via `metainfo`. Remote HTTP/HTTPS torrent metadata URLs are rejected.
 
+Server-configured storage directories are authoritative by default.
+`torrent-add` ignores client-supplied `download_dir` / `download-dir` fields,
+`session-set` ignores `download_dir`, and `torrent-set` / `torrent-set-location`
+ignore `location`. Set
+`compatibility.transmission.allow_download_dir_override = true` to honor those
+fields. Session-level directory changes follow normal
+native configuration validation, including the rule that global storage paths
+cannot change while torrents depend on them. Directory fields returned by the
+adapter report the torrent's server-resolved completed-data directory.
+
 `torrent-add` and `torrent-set` additionally accept an optional native
 compatibility extension `profile`. A string selects a configured profile during
 the same durable add/assignment path used by the native API; explicit `null` in

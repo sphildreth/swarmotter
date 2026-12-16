@@ -21,6 +21,9 @@ max_request_body_bytes = 16777216
 # --- Compatibility APIs ---
 [compatibility.transmission]
 enabled = false
+# Allow Transmission clients to set or move per-torrent download directories.
+# When false, client directory fields are ignored and server configuration wins.
+allow_download_dir_override = false
 
 [compatibility.qbittorrent]
 enabled = false

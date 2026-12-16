@@ -204,7 +204,11 @@ adapter surfaces remain isolated from native daemon configuration.
 
 Compatibility adapters, including `[compatibility.qbittorrent]`, are contract
 surfaces that do not change torrent transport behavior. They must route through
-the native API and keep containment and socket policy unchanged.
+the native API and keep containment and socket policy unchanged. Storage
+directories remain server configuration by default: the Transmission adapter
+ignores client directory and location fields unless
+`compatibility.transmission.allow_download_dir_override` is enabled
+(ADR-0095).
 
 qBittorrent categories remain labels in durable native state. An exact category
 match to a configured named profile may select that profile at registration;

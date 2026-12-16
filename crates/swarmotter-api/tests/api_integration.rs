@@ -3302,6 +3302,7 @@ async fn qbittorrent_categories_profiles_and_lifecycle_inspection_flow() {
 async fn transmission_profile_add_set_and_status_flow() {
     let mut cfg = Config::default();
     cfg.compatibility.transmission.enabled = true;
+    cfg.storage.download_dir = Some("/srv/complete".into());
     cfg.profiles.profiles.insert(
         "automation".into(),
         PolicyProfile {
@@ -3333,7 +3334,7 @@ async fn transmission_profile_add_set_and_status_flow() {
     assert_eq!(status, StatusCode::OK);
     let added = &body["arguments"]["torrent-added"];
     assert_eq!(added["status"], 0);
-    assert_eq!(added["downloadDir"], "/arr/incoming");
+    assert_eq!(added["downloadDir"], "/srv/complete");
     assert_eq!(added["labels"], serde_json::json!(["arr", "import"]));
     let id = added["id"].as_i64().unwrap();
     let hash = added["hashString"].as_str().unwrap().to_string();
@@ -3341,6 +3342,7 @@ async fn transmission_profile_add_set_and_status_flow() {
     let (status, policy) = get_json(&app, &format!("/api/v1/torrents/{hash}/policy")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(policy["data"]["profile"]["name"], "automation");
+    assert_eq!(policy["data"]["download_dir"]["value"], "/srv/complete");
 
     let (status, body) = transmission_rpc(
         app.clone(),
@@ -3362,10 +3364,10 @@ async fn transmission_profile_add_set_and_status_flow() {
     assert_eq!(row["doneDate"], 0);
     assert_eq!(row["errorString"], "");
     assert_eq!(row["labels"], serde_json::json!(["arr", "import"]));
-    assert_eq!(row["downloadDir"], "/arr/incoming");
+    assert_eq!(row["downloadDir"], "/srv/complete");
 
     // `profile: null` deliberately clears the compatibility profile extension
-    // while normal labels and location mutations still use native operations.
+    // while normal labels still use native operations.
     let (status, body) = transmission_rpc(
         app.clone(),
         &session,
@@ -3374,6 +3376,26 @@ async fn transmission_profile_add_set_and_status_flow() {
             "arguments": {
                 "ids": [id],
                 "profile": null,
+                "labels": ["arr", "complete"]
+            }
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["result"], "success");
+    let (status, policy) = get_json(&app, &format!("/api/v1/torrents/{hash}/policy")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(policy["data"]["profile"].is_null());
+
+    // Transmission directory mutations are ignored while server storage wins.
+    let (status, body) = transmission_rpc(
+        app.clone(),
+        &session,
+        serde_json::json!({
+            "method": "torrent-set",
+            "arguments": {
+                "ids": [id],
                 "labels": ["arr", "complete"],
                 "location": "/arr/complete"
             }
@@ -3385,7 +3407,7 @@ async fn transmission_profile_add_set_and_status_flow() {
     assert_eq!(body["result"], "success");
     let (status, policy) = get_json(&app, &format!("/api/v1/torrents/{hash}/policy")).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(policy["data"]["profile"].is_null());
+    assert_eq!(policy["data"]["download_dir"]["value"], "/srv/complete");
 
     let (status, body) = transmission_rpc(
         app.clone(),
@@ -3413,7 +3435,175 @@ async fn transmission_profile_add_set_and_status_flow() {
     let row = &body["arguments"]["torrents"][0];
     assert_eq!(row["status"], 4);
     assert_eq!(row["labels"], serde_json::json!(["arr", "complete"]));
-    assert_eq!(row["downloadDir"], "/arr/complete");
+    assert_eq!(row["downloadDir"], "/srv/complete");
+}
+
+#[tokio::test]
+async fn transmission_rpc_never_overrides_server_storage_directories() {
+    let mut cfg = Config::default();
+    cfg.compatibility.transmission.enabled = true;
+    cfg.storage.download_dir = Some("/srv/complete".into());
+    cfg.storage.incomplete_dir = Some("/srv/incoming".into());
+    let (state, daemon) = fake_daemon::fake_state_with_config_and_daemon(cfg);
+    let app = swarmotter_api::app_router(state);
+    let session = transmission_session(app.clone(), None).await;
+
+    for (key, index) in [("download-dir", 9_401), ("download_dir", 9_402)] {
+        let mut arguments = serde_json::Map::new();
+        arguments.insert(
+            "filename".into(),
+            serde_json::json!(named_magnet(index, "transmission-storage-authority")),
+        );
+        arguments.insert("paused".into(), serde_json::json!(true));
+        arguments.insert(key.into(), serde_json::json!("/tmp/client-override"));
+        let (status, body) = transmission_rpc(
+            app.clone(),
+            &session,
+            serde_json::json!({
+                "method": "torrent-add",
+                "arguments": arguments,
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let added = &body["arguments"]["torrent-added"];
+        assert_eq!(added["downloadDir"], "/srv/complete");
+        let hash = added["hashString"].as_str().unwrap();
+        let (status, policy) = get_json(&app, &format!("/api/v1/torrents/{hash}/policy")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(policy["data"]["download_dir"]["value"], "/srv/complete");
+    }
+
+    let (status, body) = transmission_rpc(
+        app.clone(),
+        &session,
+        serde_json::json!({
+            "method": "session-set",
+            "arguments": {
+                "download-dir": "/tmp/client-session-override",
+                "speed-limit-down": 123
+            }
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["result"], "success");
+    let configured = daemon.get_config().await;
+    assert_eq!(
+        configured.storage.download_dir.as_deref(),
+        Some("/srv/complete")
+    );
+    assert_eq!(
+        configured.storage.incomplete_dir.as_deref(),
+        Some("/srv/incoming")
+    );
+    assert_eq!(configured.bandwidth.global_download, 123 * 1024);
+}
+
+#[tokio::test]
+async fn transmission_rpc_allows_storage_overrides_when_explicitly_enabled() {
+    let mut cfg = Config::default();
+    cfg.network.mode = NetworkContainmentMode::Disabled;
+    cfg.compatibility.transmission.enabled = true;
+    cfg.compatibility.transmission.allow_download_dir_override = true;
+    cfg.storage.download_dir = Some("/srv/complete".into());
+    cfg.storage.incomplete_dir = Some("/srv/incoming".into());
+    let (state, daemon) = fake_daemon::fake_state_with_config_and_daemon(cfg);
+    let app = swarmotter_api::app_router(state);
+    let session = transmission_session(app.clone(), None).await;
+
+    let (status, body) = transmission_rpc(
+        app.clone(),
+        &session,
+        serde_json::json!({
+            "method": "torrent-add",
+            "arguments": {
+                "filename": named_magnet(9_501, "transmission-override-enabled"),
+                "download-dir": "/arr/incoming",
+                "paused": true
+            }
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let added = &body["arguments"]["torrent-added"];
+    assert_eq!(added["downloadDir"], "/arr/incoming");
+    let id = added["id"].as_i64().unwrap();
+    let hash = added["hashString"].as_str().unwrap().to_string();
+    let (status, policy) = get_json(&app, &format!("/api/v1/torrents/{hash}/policy")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(policy["data"]["download_dir"]["value"], "/arr/incoming");
+
+    let (status, body) = transmission_rpc(
+        app.clone(),
+        &session,
+        serde_json::json!({
+            "method": "torrent-set",
+            "arguments": { "ids": [id], "location": "/arr/complete-set" }
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["result"], "success");
+    let (status, policy) = get_json(&app, &format!("/api/v1/torrents/{hash}/policy")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(policy["data"]["download_dir"]["value"], "/arr/complete-set");
+
+    let (status, body) = transmission_rpc(
+        app.clone(),
+        &session,
+        serde_json::json!({
+            "method": "torrent-set-location",
+            "arguments": { "ids": [id], "location": "/arr/complete-moved" }
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["result"], "success");
+    let (status, policy) = get_json(&app, &format!("/api/v1/torrents/{hash}/policy")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        policy["data"]["download_dir"]["value"],
+        "/arr/complete-moved"
+    );
+
+    let (status, body) = transmission_rpc(
+        app.clone(),
+        &session,
+        serde_json::json!({
+            "method": "session-set",
+            "arguments": { "download-dir": "/srv/session-downloads" }
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["result"], "success");
+    let configured = daemon.get_config().await;
+    assert_eq!(
+        configured.storage.download_dir.as_deref(),
+        Some("/srv/session-downloads")
+    );
+
+    let (status, body) = transmission_rpc(
+        app,
+        &session,
+        serde_json::json!({
+            "method": "session-set",
+            "arguments": { "download-dir": "   " }
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["result"]
+        .as_str()
+        .is_some_and(|message| message.contains("must not be empty")));
 }
 
 #[tokio::test]
@@ -4789,7 +4979,7 @@ async fn transmission_rpc_covers_remaining_dispatch_methods() {
     assert_eq!(status, StatusCode::OK);
     assert!(body["result"].is_object());
 
-    // torrent_set_location
+    // torrent_set_location ignores directory overrides by default.
     let (status, body) = transmission_rpc(
         app.clone(),
         &session,
@@ -4944,7 +5134,7 @@ async fn transmission_rpc_covers_remaining_dispatch_methods() {
     assert_eq!(status, StatusCode::OK);
     assert!(body["result"]["ip_protocol"].is_string());
 
-    // session_set: change download_dir via patch
+    // session_set: download_dir is ignored and server storage stays authoritative.
     let (status, body) = transmission_rpc(
         app.clone(),
         &session,

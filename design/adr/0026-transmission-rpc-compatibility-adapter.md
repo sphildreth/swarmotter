@@ -39,6 +39,10 @@ containment and authentication behavior.
 - The adapter must reject remote HTTP/HTTPS torrent URL fetching in
   `torrent-add` to preserve existing containment boundaries until a separate
   design decision.
+- Server-configured storage directories are authoritative by default: the
+  adapter ignores add/session directory fields and location mutations unless
+  `compatibility.transmission.allow_download_dir_override` is explicitly
+  enabled (ADR-0095).
 - Compatibility support is scoped to Transmission RPC only for now. No qBittorrent API
   compatibility work is included, and compatibility surfaces are treated as isolated
   adapters so another API can be added later if justified.
@@ -61,6 +65,7 @@ containment and authentication behavior.
 
 - `design/api.md`
 - `design/configuration.md`
+- [ADR-0095: Transmission Compatibility Uses Server-Configured Storage Directories](0095-transmission-storage-authority.md)
 - `docs/configuration.md`
 - `docs/getting-started.md`
 - `CHANGELOG.md`

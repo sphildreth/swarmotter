@@ -23,6 +23,11 @@ date or duration estimates.
 
 ### Changed
 
+- Transmission compatibility adds `compatibility.transmission.allow_download_dir_override`
+  (default `false`). When false, client `download-dir` / `download_dir` and
+  `location` fields are ignored and server-configured storage directories are
+  authoritative; when true, add, location, and session directory fields are
+  honored through native storage operations.
 - Source-only containment now pins `SO_BINDTODEVICE` to the source address's
   owning interface; undiscoverable source devices fail closed.
 - Containment policy evaluation is cached for a bounded interval so peer

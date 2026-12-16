@@ -114,6 +114,11 @@ pub struct TransmissionCompatibilityConfig {
     /// Enable the Transmission RPC compatibility adapter at `/transmission/rpc`.
     #[serde(default)]
     pub enabled: bool,
+    /// Allow Transmission compatibility requests to set per-torrent download
+    /// directories and relocate payloads. When false (the default), the
+    /// adapter ignores directory fields and uses server configuration.
+    #[serde(default)]
+    pub allow_download_dir_override: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -940,6 +945,7 @@ mod tests {
         assert!(cfg.logging.file);
         assert!(!cfg.torrent.selfish);
         assert!(!cfg.compatibility.transmission.enabled);
+        assert!(!cfg.compatibility.transmission.allow_download_dir_override);
         assert!(matches!(
             cfg.autopilot.mode,
             crate::autopilot::AutopilotMode::Act
@@ -1335,12 +1341,14 @@ mode = "disabled"
 
 [compatibility.transmission]
 enabled = true
+allow_download_dir_override = true
 
 [compatibility.qbittorrent]
 enabled = true
 "#;
         let cfg = Config::from_toml_str(toml).unwrap();
         assert!(cfg.compatibility.transmission.enabled);
+        assert!(cfg.compatibility.transmission.allow_download_dir_override);
         assert!(cfg.compatibility.qbittorrent.enabled);
 
         let cfg = Config::default();
@@ -1351,12 +1359,17 @@ enabled = true
                 "true".into(),
             ),
             (
+                "SWARMOTTER_COMPATIBILITY__TRANSMISSION__ALLOW_DOWNLOAD_DIR_OVERRIDE".into(),
+                "true".into(),
+            ),
+            (
                 "SWARMOTTER_COMPATIBILITY__QBITTORRENT__ENABLED".into(),
                 "true".into(),
             ),
         ];
         let cfg = cfg.apply_env_overrides(&env).unwrap();
         assert!(cfg.compatibility.transmission.enabled);
+        assert!(cfg.compatibility.transmission.allow_download_dir_override);
         assert!(cfg.compatibility.qbittorrent.enabled);
     }
 

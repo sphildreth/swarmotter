@@ -93,7 +93,12 @@ ADR-0009 and ADR-0010.
   label and profile-assignment transactions. qBittorrent lifecycle, location, file, tracker, and
   property endpoints plus Transmission's optional `profile` add/set field are
   translations over the same `DaemonOps` behavior; neither surface maintains
-  a second torrent store or routing path (ADR-0061).
+  a second torrent store or routing path (ADR-0061). Transmission storage
+  directories are server-configured by default: `torrent-add` and
+  `session-set` ignore directory fields and `torrent-set` /
+  `torrent-set-location` ignore location fields unless
+  `compatibility.transmission.allow_download_dir_override` is enabled
+  (ADR-0095).
 - Native and compatibility selectors accept only canonical 40-character v1 or
   hybrid-primary locators and 64-character pure-v2 locators. A hybrid's full
   v2 locator resolves to its canonical v1 record. The 20-byte peer/tracker/DHT

@@ -817,6 +817,7 @@ fn operation(route: &RouteDoc, method: &str) -> Value {
             "parity_limits": [
                 "Methods not listed in x-swarmotter-supported-rpc-methods return JSON-RPC method-not-found.",
                 "Unsupported request fields are ignored or rejected according to the adapter contract; they do not imply full Transmission parity.",
+                "Server-configured storage directories are authoritative by default; client directory fields are ignored unless compatibility.transmission.allow_download_dir_override is true.",
                 "Session negotiation uses X-Transmission-Session-Id and the configured compatibility adapter."
             ]
         });
