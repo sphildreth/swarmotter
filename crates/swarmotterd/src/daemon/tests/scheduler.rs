@@ -49,7 +49,8 @@ async fn unfinished_engine_exit_requeues_and_releases_active_slot() {
             "engine stopped before completion; queued for retry",
             ENGINE_INCOMPLETE_RETRY_DELAY,
         )
-        .await;
+        .await
+        .is_some();
 
     assert!(queued);
     assert_eq!(
@@ -1120,4 +1121,58 @@ async fn engine_task_finished_clears_restart_blocking_runtime_bookkeeping() {
         runtime.rate_samples.read().await.contains_key(&hash),
         "rate samples should survive normal engine task exit"
     );
+}
+
+#[tokio::test]
+async fn retry_backoff_scales_exponentially_to_cap_and_resets_on_resume() {
+    let cfg = Config::default();
+    let health = NetworkHealth::blocked(
+        NetworkContainmentMode::Disabled,
+        swarmotter_core::models::network::NetworkContainmentStatus::Disabled,
+        "disabled",
+    );
+    let runtime = DaemonRuntime::new(cfg, health);
+    let bytes = swarmotter_core::meta::build_single_file_torrent(
+        "retry-backoff.bin",
+        b"retry backoff payload",
+        8,
+        None,
+        false,
+    );
+    let meta = swarmotter_core::meta::parse_torrent(&bytes).unwrap();
+    let hash = TorrentKey::v1(meta.info_hash);
+    let mut torrent = Torrent::new(meta, 1);
+    torrent.state = TorrentState::Downloading;
+    runtime.registry.lock().await.add(torrent).unwrap();
+    runtime.queue.lock().await.add(hash);
+
+    let delays = [60u64, 120, 240, 480, 900, 900];
+    for expected_secs in delays {
+        let delay = runtime
+            .queue_torrent_for_retry(
+                hash,
+                "engine stopped before completion; queued for retry",
+                ENGINE_INCOMPLETE_RETRY_DELAY,
+            )
+            .await
+            .expect("retry should queue");
+        assert_eq!(delay, Duration::from_secs(expected_secs));
+    }
+
+    runtime.resume(&hash).await.unwrap();
+    assert!(!runtime
+        .engine_retry_attempts
+        .read()
+        .await
+        .contains_key(&hash));
+
+    let reset_delay = runtime
+        .queue_torrent_for_retry(
+            hash,
+            "engine stopped before completion; queued for retry",
+            ENGINE_INCOMPLETE_RETRY_DELAY,
+        )
+        .await
+        .expect("retry after resume should start from base delay");
+    assert_eq!(reset_delay, ENGINE_INCOMPLETE_RETRY_DELAY);
 }

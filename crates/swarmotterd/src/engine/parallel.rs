@@ -13,7 +13,7 @@ impl TorrentEngine {
         max_active: usize,
         storage: &StorageIo,
         have: &mut PieceBitfield,
-        bad_peers: &mut HashMap<SocketAddr, Instant>,
+        bad_peers: &mut HashMap<SocketAddr, PeerFailureState>,
         peer_backoff: &mut HashMap<SocketAddr, Instant>,
     ) -> (bool, Vec<PeerAddr>, Vec<EngineCommand>) {
         if candidates.len() < 2 {
@@ -114,7 +114,11 @@ impl TorrentEngine {
                             Ok((peer_addr, Err(e))) => {
                                 tracing::debug!(peer = %peer_addr.socket_addr(), error = %e, "parallel peer failed; suppressing");
                                 record_peer_disconnect(&self.state).await;
-                                backoff_failed_peer(bad_peers, peer_addr.socket_addr());
+                                backoff_failed_peer_for_error(
+                                    bad_peers,
+                                    peer_addr.socket_addr(),
+                                    &e,
+                                );
                             }
                             Err(_) => {
                                 record_peer_disconnect(&self.state).await;
@@ -328,13 +332,13 @@ impl TorrentEngine {
 }
 
 struct ParallelCandidateSuppression<'a> {
-    bad_peers: &'a HashMap<SocketAddr, Instant>,
+    bad_peers: &'a HashMap<SocketAddr, PeerFailureState>,
     peer_backoff: &'a HashMap<SocketAddr, Instant>,
 }
 
 impl<'a> ParallelCandidateSuppression<'a> {
     fn new(
-        bad_peers: &'a HashMap<SocketAddr, Instant>,
+        bad_peers: &'a HashMap<SocketAddr, PeerFailureState>,
         peer_backoff: &'a HashMap<SocketAddr, Instant>,
     ) -> Self {
         Self {
@@ -376,7 +380,7 @@ pub(super) fn merge_parallel_candidate_iter<I>(
     candidates: &mut Vec<PeerAddr>,
     seen: &mut HashSet<SocketAddr>,
     peers: I,
-    bad_peers: &HashMap<SocketAddr, Instant>,
+    bad_peers: &HashMap<SocketAddr, PeerFailureState>,
     peer_backoff: &HashMap<SocketAddr, Instant>,
     allow_ipv6: bool,
     peer_filter: &swarmotter_core::peer_filter::PeerFilter,
@@ -400,7 +404,7 @@ pub(super) fn push_parallel_candidate(
     candidates: &mut Vec<PeerAddr>,
     seen: &mut HashSet<SocketAddr>,
     peer: PeerAddr,
-    bad_peers: &HashMap<SocketAddr, Instant>,
+    bad_peers: &HashMap<SocketAddr, PeerFailureState>,
     peer_backoff: &HashMap<SocketAddr, Instant>,
     allow_ipv6: bool,
     peer_filter: &swarmotter_core::peer_filter::PeerFilter,
@@ -409,7 +413,7 @@ pub(super) fn push_parallel_candidate(
         return false;
     }
     let addr = peer.socket_addr();
-    if peer_is_backed_off(bad_peers, addr) || peer_is_backed_off(peer_backoff, addr) {
+    if peer_is_failed_backed_off(bad_peers, addr) || peer_is_backed_off(peer_backoff, addr) {
         return false;
     }
     if !seen.insert(addr) {

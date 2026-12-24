@@ -13,16 +13,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex, Semaphore};
 use tokio::time::timeout;
 
 use swarmotter_core::dht::{
     self, build_get_peers, build_ping, KrpcResponse, NodeId, RoutingTable, TransactionId,
 };
-use swarmotter_core::error::Result;
+use swarmotter_core::error::{CoreError, Result};
 use swarmotter_core::hash::PeerInfoHash;
 use swarmotter_core::net::{ContainedUdpSocket, NetworkBinder};
 use swarmotter_core::peer::PeerAddr;
@@ -31,6 +32,8 @@ const DHT_ALPHA: usize = 8;
 const DHT_QUERY_WINDOW: Duration = Duration::from_millis(1_200);
 const DHT_MAX_QUERIES: usize = 96;
 const DHT_MAX_PEERS: usize = 256;
+const DHT_DEFAULT_DEADLINE: Duration = Duration::from_secs(12);
+const DHT_MAX_CONCURRENT_LOOKUPS: usize = 32;
 
 /// Summary of a bounded DHT lookup.
 #[derive(Debug, Clone, Default)]
@@ -69,14 +72,65 @@ impl DhtAddressFamily {
     }
 }
 
+struct PendingDhtTxn {
+    expected_from: SocketAddr,
+    tx: mpsc::UnboundedSender<(SocketAddr, KrpcResponse)>,
+}
+
+#[derive(Default)]
+struct PendingDhtTable {
+    closed: bool,
+    txns: HashMap<TransactionId, PendingDhtTxn>,
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct PendingBatchGuard {
+    pending: Arc<StdMutex<PendingDhtTable>>,
+    txns: Vec<TransactionId>,
+}
+
+impl Drop for PendingBatchGuard {
+    fn drop(&mut self) {
+        if self.txns.is_empty() {
+            return;
+        }
+        let mut table = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        for txn in &self.txns {
+            table.txns.remove(txn);
+        }
+    }
+}
+
+struct DhtFamilySocket {
+    socket: Arc<dyn ContainedUdpSocket>,
+    pending: Arc<StdMutex<PendingDhtTable>>,
+    closed: AtomicBool,
+    _recv_task: AbortOnDrop,
+}
+
+impl DhtFamilySocket {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+}
+
 /// A live DHT runner bound to a contained UDP socket.
 pub struct DhtRunner {
     self_id: NodeId,
     binder: Arc<dyn NetworkBinder>,
     table: Arc<Mutex<RoutingTable>>,
-    bootstrap: Vec<SocketAddr>,
+    bootstrap: Arc<Mutex<Vec<SocketAddr>>>,
+    bootstrap_specs: Vec<String>,
     port: u16,
-    socket_lock: Mutex<()>,
+    sockets: Arc<Mutex<HashMap<DhtAddressFamily, Arc<DhtFamilySocket>>>>,
+    lookup_semaphore: Arc<Semaphore>,
 }
 
 impl DhtRunner {
@@ -90,10 +144,19 @@ impl DhtRunner {
             self_id,
             binder,
             table: Arc::new(Mutex::new(RoutingTable::new(16))),
-            bootstrap,
+            bootstrap: Arc::new(Mutex::new(bootstrap)),
+            bootstrap_specs: Vec::new(),
             port,
-            socket_lock: Mutex::new(()),
+            sockets: Arc::new(Mutex::new(HashMap::new())),
+            lookup_semaphore: Arc::new(Semaphore::new(DHT_MAX_CONCURRENT_LOOKUPS)),
         }
+    }
+
+    /// Attach raw bootstrap `host:port` specs so DHT can lazily re-resolve
+    /// them through the binder if initial startup resolution returned empty.
+    pub fn with_bootstrap_specs(mut self, specs: Vec<String>) -> Self {
+        self.bootstrap_specs = specs;
+        self
     }
 
     /// Derive a node id from a peer id seed.
@@ -104,23 +167,118 @@ impl DhtRunner {
     /// Open the contained UDP socket. Returns an error in fail-closed mode.
     #[allow(dead_code)]
     pub async fn socket(&self) -> Result<Box<dyn ContainedUdpSocket>> {
-        self.socket_for(self.bootstrap.first().copied()).await
+        let first = self.bootstrap.lock().await.first().copied();
+        self.socket_for(first).await
     }
 
     async fn socket_for(&self, remote: Option<SocketAddr>) -> Result<Box<dyn ContainedUdpSocket>> {
         self.binder.udp_socket_on(remote, self.port).await
     }
 
+    async fn get_or_open_family_socket(
+        &self,
+        family: DhtAddressFamily,
+        hint: SocketAddr,
+    ) -> Result<Arc<DhtFamilySocket>> {
+        let mut guard = self.sockets.lock().await;
+        if let Some(existing) = guard.get(&family) {
+            if !existing.is_closed() {
+                return Ok(existing.clone());
+            }
+            guard.remove(&family);
+        }
+
+        let socket: Arc<dyn ContainedUdpSocket> = self.socket_for(Some(hint)).await?.into();
+        let pending = Arc::new(StdMutex::new(PendingDhtTable::default()));
+        let task_socket = socket.clone();
+        let task_pending = pending.clone();
+        let weak_sockets: Weak<Mutex<HashMap<DhtAddressFamily, Arc<DhtFamilySocket>>>> =
+            Arc::downgrade(&self.sockets);
+
+        let entry = Arc::new_cyclic(|weak_entry: &Weak<DhtFamilySocket>| {
+            let weak_entry = weak_entry.clone();
+            let recv_handle = tokio::spawn(async move {
+                let mut buf = vec![0u8; 2048];
+                while let Ok((from, n)) = task_socket.recv_from(&mut buf).await {
+                    let Ok(resp) = dht::parse_response(&buf[..n]) else {
+                        continue;
+                    };
+                    let sender = {
+                        let mut table = task_pending.lock().unwrap_or_else(|e| e.into_inner());
+                        match table.txns.get(&resp.txn) {
+                            Some(pending_txn) if pending_txn.expected_from == from => {
+                                table.txns.remove(&resp.txn).map(|p| p.tx)
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(tx) = sender {
+                        let _ = tx.send((from, resp));
+                    }
+                }
+                if let Some(entry) = weak_entry.upgrade() {
+                    entry.closed.store(true, Ordering::Release);
+                }
+                {
+                    let mut table = task_pending.lock().unwrap_or_else(|e| e.into_inner());
+                    table.closed = true;
+                    table.txns.clear();
+                }
+                if let (Some(sockets), Some(entry)) = (weak_sockets.upgrade(), weak_entry.upgrade())
+                {
+                    let mut map = sockets.lock().await;
+                    if map
+                        .get(&family)
+                        .is_some_and(|current| Arc::ptr_eq(current, &entry))
+                    {
+                        map.remove(&family);
+                    }
+                }
+            });
+            DhtFamilySocket {
+                socket,
+                pending,
+                closed: AtomicBool::new(false),
+                _recv_task: AbortOnDrop(recv_handle),
+            }
+        });
+
+        guard.insert(family, entry.clone());
+        Ok(entry)
+    }
+
+    async fn ensure_bootstrap_resolved(&self) -> Vec<SocketAddr> {
+        {
+            let guard = self.bootstrap.lock().await;
+            if !guard.is_empty() {
+                return guard.clone();
+            }
+        }
+        if self.bootstrap_specs.is_empty() {
+            return Vec::new();
+        }
+        let resolved =
+            resolve_bootstrap_with_binder(self.binder.as_ref(), &self.bootstrap_specs).await;
+        if !resolved.is_empty() {
+            let mut guard = self.bootstrap.lock().await;
+            if guard.is_empty() {
+                *guard = resolved.clone();
+            }
+            return guard.clone();
+        }
+        Vec::new()
+    }
+
     /// Bootstrap: ping each configured bootstrap node so it learns about us
     /// and we learn its id, inserting it into the routing table.
     #[allow(dead_code)]
     pub async fn bootstrap(&self) -> Result<()> {
-        let _socket_guard = self.socket_lock.lock().await;
-        for addr in &self.bootstrap {
-            let socket = self.socket_for(Some(*addr)).await?;
+        let bootstrap = self.ensure_bootstrap_resolved().await;
+        for addr in bootstrap {
+            let socket = self.socket_for(Some(addr)).await?;
             let txn = TransactionId::random();
             let q = build_ping(txn, self.self_id);
-            let _ = socket.send_to(*addr, &q).await;
+            let _ = socket.send_to(addr, &q).await;
             // Best-effort: read a response with a short timeout.
             let mut buf = vec![0u8; 2048];
             if let Ok(Ok((from, n))) =
@@ -145,11 +303,38 @@ impl DhtRunner {
         info_hash: PeerInfoHash,
         max_rounds: usize,
     ) -> Result<DhtLookupResult> {
-        let _socket_guard = self.socket_lock.lock().await;
+        self.get_peers_with_stats_with_deadline(
+            info_hash,
+            max_rounds,
+            Instant::now() + DHT_DEFAULT_DEADLINE,
+        )
+        .await
+    }
+
+    /// Iterative `get_peers` bounded by an explicit wall-clock deadline so
+    /// partial peers already discovered in earlier rounds are returned cleanly.
+    pub async fn get_peers_with_stats_with_deadline(
+        &self,
+        info_hash: PeerInfoHash,
+        max_rounds: usize,
+        deadline: Instant,
+    ) -> Result<DhtLookupResult> {
+        let started = Instant::now();
+        let remaining = deadline.saturating_duration_since(started);
+        if remaining.is_zero() {
+            return Ok(DhtLookupResult::default());
+        }
+        let Ok(permit) = timeout(remaining, self.lookup_semaphore.acquire()).await else {
+            return Ok(DhtLookupResult::default());
+        };
+        let _permit =
+            permit.map_err(|_| CoreError::Internal("DHT lookup semaphore closed".into()))?;
+
+        let bootstrap = self.ensure_bootstrap_resolved().await;
         let target = NodeId::from_bytes(*info_hash.as_bytes());
-        let mut hints = self.lookup_family_hints(target).await;
-        if hints.is_empty() && !self.bootstrap.is_empty() {
-            for addr in &self.bootstrap {
+        let mut hints = self.lookup_family_hints(target, &bootstrap).await;
+        if hints.is_empty() && !bootstrap.is_empty() {
+            for addr in &bootstrap {
                 add_family_hint(&mut hints, *addr);
             }
         }
@@ -160,7 +345,7 @@ impl DhtRunner {
         let mut first_error = None;
         let mut index = 0usize;
 
-        while index < hints.len() {
+        while index < hints.len() && Instant::now() < deadline {
             let hint = hints[index];
             index += 1;
             let family = DhtAddressFamily::for_addr(hint);
@@ -168,10 +353,10 @@ impl DhtRunner {
                 continue;
             }
 
-            let socket: Arc<dyn ContainedUdpSocket> = match self.socket_for(Some(hint)).await {
+            let family_socket = match self.get_or_open_family_socket(family, hint).await {
                 Ok(socket) => {
                     opened_socket = true;
-                    socket.into()
+                    socket
                 }
                 Err(e) => {
                     if first_error.is_none() {
@@ -181,8 +366,19 @@ impl DhtRunner {
                 }
             };
 
+            let allow_family_reserve = attempted_families.len() == 1;
             let (partial, deferred_hints) = self
-                .get_peers_with_socket(info_hash, max_rounds, socket, family, hint)
+                .get_peers_with_socket(
+                    info_hash,
+                    max_rounds,
+                    family_socket,
+                    family,
+                    hint,
+                    &bootstrap,
+                    started,
+                    deadline,
+                    allow_family_reserve,
+                )
                 .await;
             result.queried_nodes += partial.queried_nodes;
             result.responding_nodes += partial.responding_nodes;
@@ -205,34 +401,28 @@ impl DhtRunner {
         Ok(result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn get_peers_with_socket(
         &self,
         info_hash: PeerInfoHash,
         max_rounds: usize,
-        socket: Arc<dyn ContainedUdpSocket>,
+        family_socket: Arc<DhtFamilySocket>,
         family: DhtAddressFamily,
         seed_hint: SocketAddr,
+        bootstrap: &[SocketAddr],
+        lookup_started: Instant,
+        lookup_deadline: Instant,
+        allow_family_reserve: bool,
     ) -> (DhtLookupResult, Vec<SocketAddr>) {
         let mut result = DhtLookupResult::default();
         let mut deferred_hints = Vec::new();
         let mut queried: HashSet<SocketAddr> = HashSet::new();
         let mut queued: HashSet<SocketAddr> = HashSet::new();
-        let mut pending: Vec<DhtCandidate> = self
-            .bootstrap
-            .iter()
-            .copied()
-            .filter(|addr| family.matches(*addr))
-            .map(|addr| DhtCandidate { id: None, addr })
-            .collect();
+        let mut pending: Vec<DhtCandidate> = Vec::new();
         let target = NodeId::from_bytes(*info_hash.as_bytes());
-        queued.extend(pending.iter().map(|candidate| candidate.addr));
-        if family.matches(seed_hint) && queued.insert(seed_hint) {
-            pending.push(DhtCandidate {
-                id: None,
-                addr: seed_hint,
-            });
-        }
-        // Seed with any known routing-table nodes.
+        // Seed with closest known routing-table nodes first; only fall back to
+        // bootstrap nodes when the routing table has fewer than DHT_ALPHA
+        // candidates for this address family.
         {
             let table = self.table.lock().await;
             for n in table.closest(&target, 32) {
@@ -244,9 +434,34 @@ impl DhtRunner {
                 }
             }
         }
+        if pending.len() < DHT_ALPHA {
+            for addr in bootstrap.iter().copied() {
+                if family.matches(addr) && queued.insert(addr) {
+                    pending.push(DhtCandidate { id: None, addr });
+                }
+            }
+            if family.matches(seed_hint) && queued.insert(seed_hint) {
+                pending.push(DhtCandidate {
+                    id: None,
+                    addr: seed_hint,
+                });
+            }
+        }
 
-        for _ in 0..max_rounds.max(1) {
-            if queried.len() >= DHT_MAX_QUERIES || result.peers.len() >= DHT_MAX_PEERS {
+        let total_budget = lookup_deadline.saturating_duration_since(lookup_started);
+        for round in 0..max_rounds.max(1) {
+            let now = Instant::now();
+            if now >= lookup_deadline
+                || queried.len() >= DHT_MAX_QUERIES
+                || result.peers.len() >= DHT_MAX_PEERS
+            {
+                break;
+            }
+            if allow_family_reserve
+                && round >= 2
+                && !deferred_hints.is_empty()
+                && now >= lookup_started + total_budget.mul_f32(0.7)
+            {
                 break;
             }
             pending.retain(|candidate| !queried.contains(&candidate.addr));
@@ -258,64 +473,96 @@ impl DhtRunner {
             let remaining_budget = DHT_MAX_QUERIES.saturating_sub(queried.len());
             let batch_len = pending.len().min(DHT_ALPHA).min(remaining_budget);
             let batch: Vec<DhtCandidate> = pending.drain(..batch_len).collect();
-            let mut transactions: HashMap<TransactionId, SocketAddr> = HashMap::new();
+            let (resp_tx, mut resp_rx) = mpsc::unbounded_channel();
+            let mut guard = PendingBatchGuard {
+                pending: family_socket.pending.clone(),
+                txns: Vec::new(),
+            };
+            let mut outstanding = 0usize;
             for candidate in batch {
                 let addr = candidate.addr;
                 if !queried.insert(addr) {
                     continue;
                 }
                 result.queried_nodes += 1;
-                let txn = unique_transaction_id(&transactions);
+                let txn = {
+                    let mut table = family_socket
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if table.closed {
+                        None
+                    } else {
+                        let txn = unique_transaction_id(&table.txns);
+                        table.txns.insert(
+                            txn,
+                            PendingDhtTxn {
+                                expected_from: addr,
+                                tx: resp_tx.clone(),
+                            },
+                        );
+                        Some(txn)
+                    }
+                };
+                let Some(txn) = txn else {
+                    let q = build_get_peers(TransactionId::random(), self.self_id, info_hash);
+                    let _ = family_socket.socket.send_to(addr, &q).await;
+                    continue;
+                };
                 let q = build_get_peers(txn, self.self_id, info_hash);
-                if socket.send_to(addr, &q).await.is_err() {
+                if family_socket.socket.send_to(addr, &q).await.is_err() {
+                    let mut table = family_socket
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    table.txns.remove(&txn);
                     continue;
                 }
-                transactions.insert(txn, addr);
+                guard.txns.push(txn);
+                outstanding += 1;
             }
+            drop(resp_tx);
 
-            let deadline = Instant::now() + DHT_QUERY_WINDOW;
-            while !transactions.is_empty() {
-                let remaining = deadline.saturating_duration_since(Instant::now());
+            let round_deadline = (Instant::now() + DHT_QUERY_WINDOW).min(lookup_deadline);
+            while outstanding > 0 {
+                let remaining = round_deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     break;
                 }
-                let mut buf = vec![0u8; 2048];
-                let Ok(Ok((from, n))) = timeout(remaining, socket.recv_from(&mut buf)).await else {
-                    break;
-                };
-                let Ok(resp) = dht::parse_response(&buf[..n]) else {
-                    continue;
-                };
-                let Some(expected_from) = transactions.get(&resp.txn).copied() else {
-                    continue;
-                };
-                if expected_from != from {
-                    continue;
-                }
-                transactions.remove(&resp.txn);
-                result.responding_nodes += 1;
-                self.handle_response(
-                    from,
-                    &resp,
-                    &mut result.peers,
-                    &mut pending,
-                    &mut queued,
-                    &mut deferred_hints,
-                    family,
-                )
-                .await;
-                if result.peers.len() >= DHT_MAX_PEERS {
-                    result.peers.truncate(DHT_MAX_PEERS);
-                    break;
+                match timeout(remaining, resp_rx.recv()).await {
+                    Ok(Some((from, resp))) => {
+                        outstanding -= 1;
+                        result.responding_nodes += 1;
+                        self.handle_response(
+                            from,
+                            &resp,
+                            &mut result.peers,
+                            &mut pending,
+                            &mut queued,
+                            &mut deferred_hints,
+                            family,
+                        )
+                        .await;
+                        if result.peers.len() >= DHT_MAX_PEERS {
+                            result.peers.truncate(DHT_MAX_PEERS);
+                            break;
+                        }
+                    }
+                    Ok(None) | Err(_) => break,
                 }
             }
+            drop(guard);
         }
         (result, deferred_hints)
     }
 
-    async fn lookup_family_hints(&self, target: NodeId) -> Vec<SocketAddr> {
+    async fn lookup_family_hints(
+        &self,
+        target: NodeId,
+        bootstrap: &[SocketAddr],
+    ) -> Vec<SocketAddr> {
         let mut hints = Vec::new();
-        for addr in &self.bootstrap {
+        for addr in bootstrap {
             add_family_hint(&mut hints, *addr);
         }
         let table = self.table.lock().await;
@@ -368,7 +615,6 @@ impl DhtRunner {
         port: u16,
         tokens: &[(SocketAddr, Vec<u8>)],
     ) -> Result<()> {
-        let _socket_guard = self.socket_lock.lock().await;
         for (addr, token) in tokens {
             let socket = self.socket_for(Some(*addr)).await?;
             let txn = TransactionId::random();
@@ -452,7 +698,7 @@ fn add_family_hint(hints: &mut Vec<SocketAddr>, addr: SocketAddr) {
     }
 }
 
-fn unique_transaction_id(transactions: &HashMap<TransactionId, SocketAddr>) -> TransactionId {
+fn unique_transaction_id<V>(transactions: &HashMap<TransactionId, V>) -> TransactionId {
     loop {
         let txn = TransactionId::random();
         if !transactions.contains_key(&txn) {
@@ -815,5 +1061,124 @@ mod tests {
         assert_eq!(*binder.last_target.lock().unwrap(), Some(bootstrap_addr));
         assert_eq!(result.responding_nodes, 0);
         assert!(result.peers.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dht_concurrent_lookups_multiplex_without_serializing() {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let node_addr = sock.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            for idx in 0..8u8 {
+                let (n, peer) = sock.recv_from(&mut buf).await.unwrap();
+                let txn = txn_from_query(&buf[..n]);
+                let mut out = response_start([idx + 1; 20]);
+                write_bstr(&mut out, b"values");
+                out.push(b'l');
+                let mut compact_peer = Vec::new();
+                compact_peer.extend_from_slice(&[10, 0, 0, idx + 1]);
+                compact_peer.extend_from_slice(&(6881u16 + u16::from(idx)).to_be_bytes());
+                write_bstr(&mut out, &compact_peer);
+                out.push(b'e');
+                response_finish(&mut out, &txn);
+                sock.send_to(&out, peer).await.unwrap();
+            }
+        });
+
+        let binder = Arc::new(LoopbackBinder);
+        let runner = Arc::new(DhtRunner::new(NodeId::random(), binder, vec![node_addr], 0));
+        let mut handles = Vec::new();
+        for idx in 0..8u8 {
+            let r = runner.clone();
+            handles.push(tokio::spawn(async move {
+                r.get_peers_with_stats(PeerInfoHash::from_bytes([idx + 1; 20]), 1)
+                    .await
+                    .unwrap()
+            }));
+        }
+        let started = Instant::now();
+        for handle in handles {
+            let res = handle.await.unwrap();
+            assert_eq!(res.peers.len(), 1);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "concurrent lookups should share the multiplexed socket without serializing"
+        );
+        task.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dht_deadline_returns_partial_peers_already_discovered() {
+        let fast_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fast_addr = fast_sock.local_addr().unwrap();
+        let silent_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent_sock.local_addr().unwrap();
+
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let (n, peer) = fast_sock.recv_from(&mut buf).await.unwrap();
+            let txn = txn_from_query(&buf[..n]);
+            let mut out = response_start([9u8; 20]);
+            write_bstr(&mut out, b"values");
+            out.push(b'l');
+            write_bstr(&mut out, &[1, 2, 3, 4, 0x1a, 0xe1]);
+            out.push(b'e');
+            write_bstr(&mut out, b"nodes");
+            let mut node = Vec::new();
+            node.extend_from_slice(&[8u8; 20]);
+            if let SocketAddr::V4(v4) = silent_addr {
+                node.extend_from_slice(&v4.ip().octets());
+                node.extend_from_slice(&v4.port().to_be_bytes());
+            }
+            write_bstr(&mut out, &node);
+            response_finish(&mut out, &txn);
+            fast_sock.send_to(&out, peer).await.unwrap();
+        });
+
+        let binder = Arc::new(LoopbackBinder);
+        let runner = DhtRunner::new(NodeId::random(), binder, vec![fast_addr], 0);
+        let res = runner
+            .get_peers_with_stats_with_deadline(
+                PeerInfoHash::from_bytes([0x55; 20]),
+                6,
+                Instant::now() + Duration::from_millis(250),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.peers.len(), 1);
+        assert_eq!(res.peers[0].ip.to_string(), "1.2.3.4");
+        task.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dht_lazily_resolves_bootstrap_specs_when_initial_bootstrap_empty() {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let node_addr = sock.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let (n, peer) = sock.recv_from(&mut buf).await.unwrap();
+            let txn = txn_from_query(&buf[..n]);
+            let mut out = response_start([7u8; 20]);
+            write_bstr(&mut out, b"values");
+            out.push(b'l');
+            write_bstr(&mut out, &[9, 8, 7, 6, 0x1a, 0xe1]);
+            out.push(b'e');
+            response_finish(&mut out, &txn);
+            sock.send_to(&out, peer).await.unwrap();
+        });
+
+        let binder = Arc::new(LoopbackBinder);
+        let runner = DhtRunner::new(NodeId::random(), binder, vec![], 0)
+            .with_bootstrap_specs(vec![node_addr.to_string()]);
+        let res = runner
+            .get_peers_with_stats(PeerInfoHash::from_bytes([0x77; 20]), 1)
+            .await
+            .unwrap();
+
+        assert_eq!(res.peers.len(), 1);
+        assert_eq!(res.peers[0].ip.to_string(), "9.8.7.6");
+        task.await.unwrap();
     }
 }

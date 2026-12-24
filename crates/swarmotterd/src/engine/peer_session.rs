@@ -615,16 +615,28 @@ pub(super) async fn record_peer_disconnect(state: &Arc<Mutex<EngineState>>) {
     st.peer_disconnects_recent = st.peer_disconnects_recent.saturating_add(1);
 }
 
-/// Clear failure backoff for peers that fresh discovery still reports as
-/// swarm members. Discovery evidence is the retry trigger; without it a peer
-/// whose listener was briefly unavailable (startup race, restart, churn)
-/// would stay unreachable for the whole failure window.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PeerFailureState {
+    pub(super) until: Instant,
+    pub(super) failures: u32,
+    pub(super) discovery_reset_used: bool,
+}
+
+/// Clear failure backoff once for peers that fresh discovery still reports as
+/// swarm members. A single transient failure (e.g. startup race) gets one
+/// immediate retry, while chronically failing peers retain exponential backoff.
 pub(super) fn reset_failure_backoff_for_discovered(
     refreshed: &[PeerAddr],
-    bad_peers: &mut HashMap<SocketAddr, Instant>,
+    bad_peers: &mut HashMap<SocketAddr, PeerFailureState>,
 ) {
+    let now = Instant::now();
     for peer in refreshed {
-        bad_peers.remove(&peer.socket_addr());
+        if let Some(state) = bad_peers.get_mut(&peer.socket_addr()) {
+            if state.failures <= 1 && !state.discovery_reset_used {
+                state.until = now;
+                state.discovery_reset_used = true;
+            }
+        }
     }
 }
 
@@ -633,10 +645,24 @@ pub(super) fn prune_peer_backoff(backoff: &mut HashMap<SocketAddr, Instant>) {
     backoff.retain(|_, until| *until > now);
 }
 
+pub(super) fn prune_peer_failure_backoff(bad_peers: &mut HashMap<SocketAddr, PeerFailureState>) {
+    let now = Instant::now();
+    bad_peers.retain(|_, state| state.until + PEER_FAILURE_MAX_BACKOFF > now);
+}
+
 pub(super) fn peer_is_backed_off(backoff: &HashMap<SocketAddr, Instant>, peer: SocketAddr) -> bool {
     backoff
         .get(&peer)
         .is_some_and(|until| *until > Instant::now())
+}
+
+pub(super) fn peer_is_failed_backed_off(
+    bad_peers: &HashMap<SocketAddr, PeerFailureState>,
+    peer: SocketAddr,
+) -> bool {
+    bad_peers
+        .get(&peer)
+        .is_some_and(|state| state.until > Instant::now())
 }
 
 pub(super) fn backoff_peer_for(
@@ -651,8 +677,45 @@ pub(super) fn backoff_peer(backoff: &mut HashMap<SocketAddr, Instant>, peer: Soc
     backoff_peer_for(backoff, peer, PEER_IDLE_BACKOFF);
 }
 
-pub(super) fn backoff_failed_peer(backoff: &mut HashMap<SocketAddr, Instant>, peer: SocketAddr) {
-    backoff_peer_for(backoff, peer, PEER_FAILURE_BACKOFF);
+pub(super) fn backoff_failed_peer(
+    bad_peers: &mut HashMap<SocketAddr, PeerFailureState>,
+    peer: SocketAddr,
+) {
+    let now = Instant::now();
+    let entry = bad_peers.entry(peer).or_insert(PeerFailureState {
+        until: now,
+        failures: 0,
+        discovery_reset_used: false,
+    });
+    entry.failures = entry.failures.saturating_add(1);
+    let shift = entry.failures.saturating_sub(1).min(4);
+    let delay = PEER_FAILURE_BACKOFF
+        .saturating_mul(1u32 << shift)
+        .min(PEER_FAILURE_MAX_BACKOFF);
+    entry.until = now + delay;
+}
+
+pub(super) fn is_self_connection_error(error: &CoreError) -> bool {
+    matches!(error, CoreError::Internal(msg) if msg.contains("self connection detected"))
+}
+
+pub(super) fn backoff_failed_peer_for_error(
+    bad_peers: &mut HashMap<SocketAddr, PeerFailureState>,
+    peer: SocketAddr,
+    error: &CoreError,
+) {
+    if is_self_connection_error(error) {
+        bad_peers.insert(
+            peer,
+            PeerFailureState {
+                until: Instant::now() + PEER_FAILURE_MAX_BACKOFF,
+                failures: u32::MAX,
+                discovery_reset_used: true,
+            },
+        );
+    } else {
+        backoff_failed_peer(bad_peers, peer);
+    }
 }
 
 pub(super) fn rotated_peer_candidates(
@@ -715,6 +778,9 @@ pub(super) async fn connect_peer_wire_with_transport(
         {
             Ok(session) => return Ok(session),
             Err(e) => {
+                if is_self_connection_error(&e) {
+                    return Err(e);
+                }
                 if idx + 1 < transports.len() {
                     tracing::debug!(
                         peer = %peer_addr.socket_addr(),

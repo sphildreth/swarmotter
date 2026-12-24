@@ -397,6 +397,7 @@ impl DaemonRuntime {
             let _ = handle.await;
         }
         self.engine_retry_after.write().await.clear();
+        self.engine_retry_attempts.write().await.clear();
         changed
     }
 

@@ -19,7 +19,7 @@ impl TorrentEngine {
         candidates: &[PeerAddr],
         storage: &StorageIo,
         have: &mut PieceBitfield,
-        bad_peers: &mut HashMap<SocketAddr, Instant>,
+        bad_peers: &mut HashMap<SocketAddr, PeerFailureState>,
     ) -> bool {
         use swarmotter_core::endgame::{is_endgame, OutstandingRequests};
         const ENDGAME_MAX_PEERS: usize = 4;
@@ -87,8 +87,8 @@ impl TorrentEngine {
                         any_progress = true;
                     }
                 }
-                Ok(Err(_)) => {
-                    backoff_failed_peer(bad_peers, peer_addr.socket_addr());
+                Ok(Err(e)) => {
+                    backoff_failed_peer_for_error(bad_peers, peer_addr.socket_addr(), &e);
                 }
                 // Task panic/cancellation: treat as a failed peer.
                 Err(_) => {

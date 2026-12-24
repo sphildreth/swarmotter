@@ -2172,3 +2172,66 @@ async fn failed_removal_preserves_payload_queue_and_record_across_restart() {
             .is_empty());
     }
 }
+
+#[tokio::test]
+async fn volatile_telemetry_updates_do_not_rewrite_durable_records() {
+    let root = unique_dir("volatile-telemetry-skip");
+    let state_path = root.join("state.sqlite");
+    let runtime = DaemonRuntime::with_paths_broker_and_state(
+        Config::default(),
+        disabled_health(),
+        None,
+        None,
+        Some(state_path.clone()),
+        EventBroker::default(),
+    );
+    let bytes = swarmotter_core::meta::build_single_file_torrent(
+        "volatile-telemetry.bin",
+        b"volatile telemetry payload",
+        8,
+        None,
+        false,
+    );
+    let hash = runtime
+        .add_torrent_file_with_options(bytes, AddTorrentOptions::new(None, true))
+        .await
+        .unwrap();
+    runtime.persist_state_full().await.unwrap();
+
+    // Mutate only volatile live telemetry fields.
+    {
+        let mut reg = runtime.registry.lock().await;
+        let torrent = reg.get_mut(&hash).unwrap();
+        torrent.rate_down = 123_456;
+        torrent.rate_up = 78_910;
+        torrent.active_peer_workers = 16;
+        torrent.known_peers = 42;
+        torrent.health.score = 88;
+        torrent.health.bars = 4;
+        torrent.health.reasons = vec!["volatile health probe".into()];
+    }
+    let before_volatile = runtime.changed_records_written_count();
+    runtime.persist_state().await.unwrap();
+    assert_eq!(
+        runtime.changed_records_written_count() - before_volatile,
+        0,
+        "volatile rate/peer/health updates must not rewrite torrent_records"
+    );
+
+    // Mutate a durable field and verify it does rewrite.
+    {
+        let mut reg = runtime.registry.lock().await;
+        let torrent = reg.get_mut(&hash).unwrap();
+        torrent.downloaded += 65_536;
+    }
+    let before_durable = runtime.changed_records_written_count();
+    runtime.persist_state().await.unwrap();
+    assert_eq!(
+        runtime.changed_records_written_count() - before_durable,
+        1,
+        "durable progress changes must still persist"
+    );
+
+    drop(runtime);
+    std::fs::remove_dir_all(root).ok();
+}

@@ -185,6 +185,11 @@ fn meta_full_fingerprint(t: &Torrent) -> u64 {
 /// immutable metadata, which is covered by the memoized metadata
 /// fingerprint. A reconciliation tick must not rewrite records whose durable
 /// content did not change (ADR-0073).
+///
+/// Volatile live telemetry (`rate_down`, `rate_up`, `active_peer_workers`,
+/// `known_peers`, and `health`) is intentionally excluded so periodic engine
+/// progress ticks on large libraries do not trigger continuous SQLite rewrites;
+/// durable state transitions, errors, and verified progress remain tracked.
 fn torrent_durable_fingerprint(t: &Torrent, meta_structural: u64, meta_full: u64) -> u64 {
     let mut hash = FnvHasher::default();
     hash.update(&meta_structural.to_le_bytes());
@@ -197,10 +202,6 @@ fn torrent_durable_fingerprint(t: &Torrent, meta_structural: u64, meta_full: u64
     hash.update(t.progress.bitfield().as_bytes());
     hash.update(&t.downloaded.to_le_bytes());
     hash.update(&t.uploaded.to_le_bytes());
-    hash.update(&t.rate_down.to_le_bytes());
-    hash.update(&t.rate_up.to_le_bytes());
-    hash.update(&(t.active_peer_workers as u64).to_le_bytes());
-    hash.update(&(t.known_peers as u64).to_le_bytes());
     if let Some(ratio) = t.seeding.ratio_limit {
         hash.update(&[1]);
         hash.update(&ratio.to_bits().to_le_bytes());
@@ -252,19 +253,6 @@ fn torrent_durable_fingerprint(t: &Torrent, meta_structural: u64, meta_full: u64
         hash.update(&[u8::from(*wanted)]);
     }
     hash.update_optional_field(t.error.as_deref().map(str::as_bytes));
-    hash.update(&[t.health.score, t.health.bars]);
-    hash.update_field(format!("{:?}", t.health.label).as_bytes());
-    hash.update(&[
-        t.health.availability_score,
-        t.health.throughput_score,
-        t.health.peer_score,
-        t.health.stability_score,
-        t.health.discovery_score,
-    ]);
-    hash.update_len(t.health.reasons.len());
-    for reason in &t.health.reasons {
-        hash.update_field(reason.as_bytes());
-    }
     hash.update(&t.download_limit.to_le_bytes());
     hash.update(&t.upload_limit.to_le_bytes());
     hash.update(&[u8::from(t.needs_metadata)]);
@@ -1483,12 +1471,14 @@ impl DaemonRuntime {
             let mut last_actions = self.autopilot_last_action.write().await;
             let mut limiters = self.torrent_limiters.write().await;
             let mut peer_permit_pools = self.torrent_peer_permit_pools.write().await;
+            let mut retry_attempts = self.engine_retry_attempts.write().await;
             for (hash, _) in &targets {
                 rate_samples.remove(hash);
                 decisions.remove(hash);
                 last_actions.remove(hash);
                 limiters.remove(hash);
                 peer_permit_pools.remove(hash);
+                retry_attempts.remove(hash);
             }
         }
         drop(ownership);

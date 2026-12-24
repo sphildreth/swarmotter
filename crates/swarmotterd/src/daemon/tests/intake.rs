@@ -574,7 +574,7 @@ async fn transient_magnet_metadata_candidate_failure_is_retried() {
     assert_eq!(torrent.state, TorrentState::Queued);
     assert_eq!(
         torrent.error.as_deref(),
-        Some(MAGNET_METADATA_NO_PEERS_RETRY_MESSAGE)
+        Some(MAGNET_METADATA_CANDIDATES_FAILED_RETRY_MESSAGE)
     );
 }
 

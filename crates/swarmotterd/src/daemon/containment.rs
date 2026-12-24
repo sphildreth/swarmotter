@@ -227,11 +227,14 @@ impl DaemonRuntime {
         let mut sample_updates = Vec::new();
         let mut events = Vec::new();
         let mut completed_for_rss = Vec::new();
+        let mut reset_retry_attempts = Vec::new();
         let mut reg = self.registry.lock().await;
         let calc = HealthCalculator::new();
         for (hash, s, engine_is_running, retry_suppressed) in &snapshots {
             if let Some(t) = reg.get_mut(hash) {
                 let previous_state = t.state;
+                let previous_downloaded = t.downloaded;
+                let previous_pieces = t.progress.pieces_have();
                 let needed_metadata = t.needs_metadata;
                 if let Some(real) = s.resolved_meta.as_ref() {
                     apply_resolved_metadata(t, real);
@@ -333,6 +336,13 @@ impl DaemonRuntime {
                 t.uploaded = s.uploaded;
                 t.active_peer_workers = s.active_peers;
                 t.known_peers = s.peers.len();
+                if t.downloaded > previous_downloaded
+                    || t.progress.pieces_have() > previous_pieces
+                    || (needed_metadata && !t.needs_metadata)
+                    || s.finished
+                {
+                    reset_retry_attempts.push(*hash);
+                }
                 if t.policy.preview_until_started && !t.needs_metadata {
                     // A metadata-only preview remains manually paused even
                     // while the short-lived metadata engine is still visible
@@ -401,6 +411,12 @@ impl DaemonRuntime {
             }
         }
         drop(reg);
+        if !reset_retry_attempts.is_empty() {
+            let mut retry_attempts = self.engine_retry_attempts.write().await;
+            for hash in reset_retry_attempts {
+                retry_attempts.remove(&hash);
+            }
+        }
         for torrent in completed_for_rss {
             self.queue_rss_verified_completion(&torrent).await;
         }

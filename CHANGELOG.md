@@ -7,7 +7,7 @@ This file records notable project changes. It follows the
 All notable changes are recorded by capability and acceptance criteria, not by
 date or duration estimates.
 
-## [Unreleased]
+## [3.4.0] - [2026-12-24]
 
 ### Added
 
@@ -69,6 +69,21 @@ date or duration estimates.
 - Tracker diagnostics and logs redact embedded credentials; RSS settings no
   longer expose feed query tokens and preserve them across full saves.
 - Backup verification rejects missing/unknown schema versions.
+- DHT lookups multiplex per address family over contained UDP sockets with
+  bounded lookup concurrency, lazy bootstrap re-resolution, and deadline-aware
+  partial results instead of serializing behind a global lock or discarding
+  IPv4 peers on dual-stack timeouts.
+- Public multi-tier torrents now announce across all tracker tiers with bounded
+  concurrency instead of stopping after the first tier returns an empty `ok`
+  response; private torrents retain single-tier BEP 12 behavior.
+- Peer admission and failure backoff now reject unspecified, multicast, and
+  broadcast peer addresses, apply capped exponential backoff to repeatedly
+  failing peers, resist repeated discovery-refresh resets on chronic failures,
+  and suppress self-connections immediately without fallback transport retries.
+- Scheduler incomplete/metadata retries use capped exponential backoff with
+  distinct messages when discovered peers fail to supply metadata versus when
+  no peers were discovered, and incremental persistence excludes volatile live
+  rate/peer/health telemetry from dirty-record detection.
 
 ## [3.3.0] - [2026-11-24]
 

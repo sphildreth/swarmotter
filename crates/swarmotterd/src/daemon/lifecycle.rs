@@ -293,6 +293,7 @@ impl DaemonRuntime {
             return Err(error);
         }
         self.engine_retry_after.write().await.remove(hash);
+        self.engine_retry_attempts.write().await.remove(hash);
         Ok(true)
     }
 }
@@ -429,6 +430,7 @@ impl DaemonOps for DaemonRuntime {
             return Ok(());
         }
         self.engine_retry_after.write().await.remove(hash);
+        self.engine_retry_attempts.write().await.remove(hash);
         {
             let mut reg = self.registry.lock().await;
             match reg.get_mut(hash) {
@@ -497,6 +499,7 @@ impl DaemonOps for DaemonRuntime {
             return Ok(());
         }
         self.engine_retry_after.write().await.remove(hash);
+        self.engine_retry_attempts.write().await.remove(hash);
         {
             let mut reg = self.registry.lock().await;
             if let Some(torrent) = reg.get_mut(hash) {
@@ -710,6 +713,7 @@ impl DaemonOps for DaemonRuntime {
     async fn reannounce(&self, hash: &TorrentKey) -> Result<()> {
         let canonical_hash = self.require_torrent_key(*hash).await?;
         let hash = &canonical_hash;
+        self.engine_retry_attempts.write().await.remove(hash);
         // If the engine is running, send a reannounce command; otherwise
         // restart the engine which announces on start.
         let tx = self.engine_cmds.lock().await.get(hash).cloned();
