@@ -7,6 +7,84 @@ This file records notable project changes. It follows the
 All notable changes are recorded by capability and acceptance criteria, not by
 date or duration estimates.
 
+## [3.4.0] - [2026-12-24]
+
+### Added
+
+- A lightweight browser restoration page and `/restore-progress` endpoint with
+  loading, record-validation, storage-ownership, payload-verification, and
+  starting phases.
+- Contained DNS resolution for torrent hostnames through binder-provided UDP
+  and TCP sockets, with `network.dns_servers` overrides and link-DNS discovery.
+- `api.trusted_hosts` for unauthenticated LAN/reverse-proxy Host names; loopback
+  and IP-literal Hosts remain accepted.
+- Independent inbound listener session ceiling and a 128 KiB seeder block cap.
+
+### Changed
+
+- Transmission compatibility adds `compatibility.transmission.allow_download_dir_override`
+  (default `false`). When false, client `download-dir` / `download_dir` and
+  `location` fields are ignored and server-configured storage directories are
+  authoritative; when true, add, location, and session directory fields are
+  honored through native storage operations.
+- Source-only containment now pins `SO_BINDTODEVICE` to the source address's
+  owning interface; undiscoverable source devices fail closed.
+- Containment policy evaluation is cached for a bounded interval so peer
+  messages do not spawn interface/route/DNS probe subprocesses per operation.
+- qBittorrent compatibility sessions are random, expiring, revocable, and bound
+  to the authentication generation that issued them.
+- Archived state verification checks SQLite schema versions and required
+  tables before a backup is accepted.
+- Reset is serialized with add/move/remove and preserves the master traffic
+  switch.
+- Native extractor rejections use the standard API error envelope; OpenAPI and
+  Transmission argument/semver compatibility were corrected.
+- Web UI column filters now query the full server-side library, and Settings
+  saves no longer overwrite concurrently edited RSS/trash configuration.
+- Release tags run the same supply-chain, JS, and deployment gates as CI and
+  must match the workspace version; the release tarball includes the CLI guide.
+
+### Fixed
+
+- Completed payloads left in the active directory after a failed completion
+  move are now recovered from the actual payload root by `move` and `recheck`,
+  instead of assuming the completed directory contains them.
+- Transient magnet metadata candidate failures (uTP no SYN-ACK, timeouts,
+  handshake failures) are retried with backoff instead of becoming terminal
+  errors.
+- Autopilot queue-slot release now requires actual slot saturation and a
+  waiting queued replacement, backs off exponentially, and clears transient
+  error text; engine start and successful progress also clear stale errors.
+- Startup ownership validation is indexed instead of pairwise, per-torrent
+  payload validation is sorted, and both run on the blocking pool so API and
+  liveness requests remain responsive. RSS-only configuration saves skip the
+  unchanged storage ownership ledger.
+- Trash rollback no longer deletes the only remaining payload copy when a move
+  or persistence rollback fails; trash metadata is fsynced and staging is
+  retained for recovery.
+- Slow uTP peers apply backpressure without truncating queued peer-wire bytes;
+  duplicate ACKs no longer inflate the congestion window.
+- Endgame hash-mismatch failures release duplicate request slots; tracker peer
+  provenance respects its retention cap.
+- Tracker diagnostics and logs redact embedded credentials; RSS settings no
+  longer expose feed query tokens and preserve them across full saves.
+- Backup verification rejects missing/unknown schema versions.
+- DHT lookups multiplex per address family over contained UDP sockets with
+  bounded lookup concurrency, lazy bootstrap re-resolution, and deadline-aware
+  partial results instead of serializing behind a global lock or discarding
+  IPv4 peers on dual-stack timeouts.
+- Public multi-tier torrents now announce across all tracker tiers with bounded
+  concurrency instead of stopping after the first tier returns an empty `ok`
+  response; private torrents retain single-tier BEP 12 behavior.
+- Peer admission and failure backoff now reject unspecified, multicast, and
+  broadcast peer addresses, apply capped exponential backoff to repeatedly
+  failing peers, resist repeated discovery-refresh resets on chronic failures,
+  and suppress self-connections immediately without fallback transport retries.
+- Scheduler incomplete/metadata retries use capped exponential backoff with
+  distinct messages when discovered peers fail to supply metadata versus when
+  no peers were discovered, and incremental persistence excludes volatile live
+  rate/peer/health telemetry from dirty-record detection.
+
 ## [3.3.0] - [2026-11-24]
 
 ### Added

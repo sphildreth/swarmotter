@@ -18,6 +18,7 @@
 
 pub mod binder;
 pub mod config;
+pub mod dns;
 pub mod http;
 pub mod probe;
 pub mod socks5;
@@ -232,6 +233,7 @@ mod tests {
             fail_closed: true,
             validate_route: true,
             validate_dns: true,
+            dns_servers: Vec::new(),
             socks5: Socks5ProxyConfig::default(),
         }
     }

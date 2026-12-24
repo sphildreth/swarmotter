@@ -78,30 +78,42 @@ impl DaemonRuntime {
             ));
         }
         let mut items = Vec::new();
-        for item in prepared {
-            if !item.eligible {
-                items.push(TrashApplyItem {
-                    torrent_key: item.key.to_locator(),
-                    name: item.torrent.meta.name.clone(),
-                    action: match request.mode {
-                        TrashSelectionMode::Torrent => "trash",
-                        TrashSelectionMode::StalePartials => "trash_stale",
-                    }
-                    .into(),
-                    status: "skipped".into(),
-                    entry_id: None,
-                    moved_bytes: 0,
-                    paths_moved: 0,
-                    error: Some("not eligible after execution-time revalidation".into()),
-                });
-                continue;
+        {
+            // Every move must be serialized with add/move/remove and must not
+            // race a live downloader or seeder writing into the same files.
+            let _ownership = self.storage_ownership_lock.lock().await;
+            for item in prepared {
+                if !item.eligible {
+                    items.push(TrashApplyItem {
+                        torrent_key: item.key.to_locator(),
+                        name: item.torrent.meta.name.clone(),
+                        action: match request.mode {
+                            TrashSelectionMode::Torrent => "trash",
+                            TrashSelectionMode::StalePartials => "trash_stale",
+                        }
+                        .into(),
+                        status: "skipped".into(),
+                        entry_id: None,
+                        moved_bytes: 0,
+                        paths_moved: 0,
+                        error: Some("not eligible after execution-time revalidation".into()),
+                    });
+                    continue;
+                }
+                // Stop and await every writer before payload paths move. This
+                // mirrors normal removal and prevents moved inodes from being
+                // modified after the trash snapshot is created.
+                self.force_stop_engine(&item.key).await;
+                let result = match request.mode {
+                    TrashSelectionMode::Torrent => self.trash_torrent_record(&item).await,
+                    TrashSelectionMode::StalePartials => self.trash_stale_files(&item).await,
+                };
+                items.push(result);
             }
-            let result = match request.mode {
-                TrashSelectionMode::Torrent => self.trash_torrent_record(&item).await,
-                TrashSelectionMode::StalePartials => self.trash_stale_files(&item).await,
-            };
-            items.push(result);
         }
+        // Reconcile only after releasing the storage-ownership lock: a stale
+        // partial move leaves the torrent record live and eligible to restart.
+        self.reconcile_queue().await;
         let _ = preview;
         Ok(TrashApplyResult {
             mode: request.mode,
@@ -376,25 +388,29 @@ impl DaemonRuntime {
                     });
                 }
                 Err(error) => {
-                    if let Err(rollback) = rollback_locations(&staging, &manifest_locations).await {
-                        return Err(CoreError::Storage(format!(
-                            "trash move failed: {error}; rollback failed: {rollback}"
-                        )));
+                    match rollback_locations(&staging, &manifest_locations).await {
+                        Ok(()) => {
+                            let _ = tokio::fs::remove_dir_all(&staging).await;
+                            return Err(error);
+                        }
+                        Err(rollback) => {
+                            // Keep the staged payload when rollback fails; the
+                            // error must never cause the only copy to be lost.
+                            return Err(CoreError::Storage(format!(
+                                "trash move failed: {error}; rollback failed: {rollback}; \
+                                 entry retained at {}",
+                                staging.display()
+                            )));
+                        }
                     }
-                    let _ = tokio::fs::remove_dir_all(&staging).await;
-                    return Err(error);
                 }
             }
         }
-        let torrent_json = serde_json::to_string(&item.torrent)
+        let torrent_json = serde_json::to_vec(&item.torrent)
             .map_err(|error| CoreError::Internal(format!("serialize trash torrent: {error}")))?;
-        tokio::fs::write(staging.join("torrent.json"), torrent_json.as_bytes()).await?;
-        let original_file = if let Some(bytes) = original_metainfo {
-            tokio::fs::write(staging.join("original.torrent"), &bytes).await?;
-            Some("original.torrent".to_string())
-        } else {
-            None
-        };
+        let original_file = original_metainfo
+            .as_ref()
+            .map(|_| "original.torrent".to_string());
         let queue = self.queue.lock().await.membership_snapshot(&item.key);
         let manifest = TrashEntryManifest {
             format: "swarmotter-trash-entry-v1".into(),
@@ -421,20 +437,73 @@ impl DaemonRuntime {
         };
         let manifest_json = serde_json::to_vec_pretty(&manifest)
             .map_err(|error| CoreError::Internal(format!("serialize trash manifest: {error}")))?;
-        tokio::fs::write(staging.join("entry.json"), manifest_json).await?;
         let final_dir = entries.join(&id);
-        tokio::fs::rename(&staging, &final_dir).await?;
 
-        self.force_stop_engine(&item.key).await;
-        self.stop_seeder(&item.key).await;
+        // Finalize the on-disk entry before the library record can be removed.
+        // Every write is durable, and any failure before the final rename is
+        // rolled back. A failed rollback retains the staging/entry directory
+        // instead of destroying the only copy of the payload.
+        let finalize = async {
+            write_file_durable(&staging.join("torrent.json"), &torrent_json).await?;
+            if let Some(bytes) = original_metainfo.as_ref() {
+                write_file_durable(&staging.join("original.torrent"), bytes).await?;
+            }
+            write_file_durable(&staging.join("entry.json"), &manifest_json).await?;
+            tokio::fs::rename(&staging, &final_dir).await?;
+            sync_dir_async(&entries).await
+        }
+        .await;
+        if let Err(error) = finalize {
+            let rollback_from = if final_dir.exists() {
+                &final_dir
+            } else {
+                &staging
+            };
+            let rollback = rollback_locations(rollback_from, &manifest.locations).await;
+            if rollback.is_ok() {
+                let _ = tokio::fs::remove_dir_all(rollback_from).await;
+            }
+            return Err(match rollback {
+                Ok(()) => error,
+                Err(rollback) => CoreError::Storage(format!(
+                    "trash entry finalization failed: {error}; data rollback failed: \
+                     {rollback}; entry retained at {}",
+                    rollback_from.display()
+                )),
+            });
+        }
+
         let previous = {
             let registry = self.registry.lock().await;
             registry.get(&item.key).cloned()
         };
         if previous.is_none() {
-            let _ = rollback_locations(&final_dir, &manifest.locations).await;
-            let _ = tokio::fs::remove_dir_all(&final_dir).await;
-            return Err(CoreError::NotFound("torrent".into()));
+            // The torrent disappeared between preparation and commit. Roll the
+            // payload back when possible; otherwise keep the entry for recovery.
+            return match rollback_locations(&final_dir, &manifest.locations).await {
+                Ok(()) => {
+                    let _ = tokio::fs::remove_dir_all(&final_dir).await;
+                    Err(CoreError::NotFound("torrent".into()))
+                }
+                Err(rollback) => Err(CoreError::Storage(format!(
+                    "torrent disappeared before trash commit; data rollback failed: \
+                     {rollback}; entry retained at {}",
+                    final_dir.display()
+                ))),
+            };
+        }
+        #[cfg(test)]
+        if self
+            .trash_rollback_conflict
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            if let Some(path) = item.paths.iter().find(|path| path.exists) {
+                let original = PathBuf::from(&path.path);
+                if let Some(parent) = original.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                tokio::fs::write(&original, b"rollback conflict").await?;
+            }
         }
         self.queue_rss_removal(&item.torrent).await;
         {
@@ -455,23 +524,34 @@ impl DaemonRuntime {
             peer_permit_pools.remove(&item.key);
         }
         if let Err(error) = self.persist_state_full().await {
-            if let Some(torrent) = previous {
-                let _ = self.registry.lock().await.add(torrent);
+            self.discard_pending_rss_removal(&item.key).await;
+            match rollback_locations(&final_dir, &manifest.locations).await {
+                Ok(()) => {
+                    if let Some(torrent) = previous {
+                        if let Err(restore) = self.registry.lock().await.add(torrent) {
+                            tracing::error!(%restore, "restore torrent after failed trash removal");
+                        }
+                    }
+                    self.queue.lock().await.add(item.key);
+                    let _ = tokio::fs::remove_dir_all(&final_dir).await;
+                    Err(error)
+                }
+                Err(rollback) => {
+                    // Leave the record removed in memory: the payload is safe in
+                    // the trash entry and can be restored through the API. Do not
+                    // delete the entry when its rollback failed.
+                    Err(CoreError::Storage(format!(
+                        "trash removal persistence failed: {error}; data rollback failed: \
+                         {rollback}; entry {id} retained at {}",
+                        final_dir.display()
+                    )))
+                }
             }
-            self.queue.lock().await.add(item.key);
-            let rollback = rollback_locations(&final_dir, &manifest.locations).await;
-            let _ = tokio::fs::remove_dir_all(&final_dir).await;
-            return Err(match rollback {
-                Ok(()) => error,
-                Err(rollback) => CoreError::Storage(format!(
-                    "trash removal persistence failed: {error}; data rollback failed: {rollback}"
-                )),
-            });
+        } else {
+            self.publish_event(torrent_removed_event(item.key, false));
+            self.publish_event(stats_updated_event());
+            Ok((id, moved_bytes, paths_moved))
         }
-        self.reconcile_queue().await;
-        self.publish_event(torrent_removed_event(item.key, false));
-        self.publish_event(stats_updated_event());
-        Ok((id, moved_bytes, paths_moved))
     }
 
     async fn trash_stale_files(&self, item: &PreparedItem) -> TrashApplyItem {
@@ -529,16 +609,19 @@ impl DaemonRuntime {
                         bytes: length,
                     });
                 }
-                Err(error) => {
-                    let rollback = rollback_stale_files(&staging, &moved).await;
-                    let _ = tokio::fs::remove_dir_all(&staging).await;
-                    return Err(match rollback {
-                        Ok(()) => error,
-                        Err(rollback) => CoreError::Storage(format!(
-                            "stale move failed: {error}; rollback failed: {rollback}"
-                        )),
-                    });
-                }
+                Err(error) => match rollback_stale_files(&staging, &moved).await {
+                    Ok(()) => {
+                        let _ = tokio::fs::remove_dir_all(&staging).await;
+                        return Err(error);
+                    }
+                    Err(rollback) => {
+                        return Err(CoreError::Storage(format!(
+                            "stale move failed: {error}; rollback failed: {rollback}; \
+                                 entry retained at {}",
+                            staging.display()
+                        )));
+                    }
+                },
             }
         }
         let manifest = TrashEntryManifest {
@@ -566,8 +649,32 @@ impl DaemonRuntime {
         };
         let manifest_json = serde_json::to_vec_pretty(&manifest)
             .map_err(|error| CoreError::Internal(format!("serialize trash manifest: {error}")))?;
-        tokio::fs::write(staging.join("entry.json"), manifest_json).await?;
-        tokio::fs::rename(&staging, entries.join(&id)).await?;
+        let final_dir = entries.join(&id);
+        let finalize = async {
+            write_file_durable(&staging.join("entry.json"), &manifest_json).await?;
+            tokio::fs::rename(&staging, &final_dir).await?;
+            sync_dir_async(&entries).await
+        }
+        .await;
+        if let Err(error) = finalize {
+            let rollback_from = if final_dir.exists() {
+                &final_dir
+            } else {
+                &staging
+            };
+            let rollback = rollback_stale_files(rollback_from, &manifest.stale_files).await;
+            if rollback.is_ok() {
+                let _ = tokio::fs::remove_dir_all(rollback_from).await;
+            }
+            return Err(match rollback {
+                Ok(()) => error,
+                Err(rollback) => CoreError::Storage(format!(
+                    "stale trash finalization failed: {error}; rollback failed: {rollback}; \
+                     entry retained at {}",
+                    rollback_from.display()
+                )),
+            });
+        }
         Ok((id, bytes, manifest.stale_files.len()))
     }
 }
@@ -837,6 +944,38 @@ async fn count_regular_files(root: &Path) -> Result<usize> {
     })
     .await
     .map_err(|error| CoreError::Storage(format!("trash file count task: {error}")))?
+}
+
+/// Create a new file, write it, and fsync both the file and its parent
+/// directory. Trash metadata must be durable before the live library record can
+/// be durably removed.
+async fn write_file_durable(path: &Path, bytes: &[u8]) -> Result<()> {
+    let path = path.to_path_buf();
+    let bytes = bytes.to_vec();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        if let Some(parent) = path.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| CoreError::Storage(format!("trash metadata write task: {error}")))?
+    .map_err(CoreError::from)
+}
+
+async fn sync_dir_async(path: &Path) -> Result<()> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || std::fs::File::open(path)?.sync_all())
+        .await
+        .map_err(|error| CoreError::Storage(format!("trash directory sync task: {error}")))?
+        .map_err(CoreError::from)
 }
 
 async fn rollback_locations(staging: &Path, locations: &[TrashLocation]) -> Result<()> {

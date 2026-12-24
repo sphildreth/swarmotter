@@ -80,11 +80,18 @@ HTTP status codes reflect the error class:
 
 - `400`: bad input.
 - `401`: missing or invalid API authentication.
-- `403`: browser origin, Fetch Metadata, or Host validation failed.
+- `403`: browser origin, Fetch Metadata, Host, or trusted-host validation failed.
 - `404`: not found.
 - `409`: duplicate.
+- `413`: request body exceeds `api.max_request_body_bytes`.
+- `415`: unsupported request content type.
+- `422`: JSON body does not match the documented schema.
 - `503`: network or containment blocked.
 - `500`: internal error.
+
+Malformed JSON and query extraction failures are returned in the same envelope
+with error code `invalid_request`; compatibility surfaces retain their own
+native error bodies.
 
 ## Authentication and limits
 
@@ -97,6 +104,16 @@ X-SwarmOtter-Auth: <token>
 ```
 
 Startup validation rejects authenticated mode unless `api.auth_token` is set.
+
+Settings reads and full-replacement results redact `api.auth_token`,
+`network.socks5.password`, and sensitive RSS feed query values. A client that
+round-trips the redacted feed URL preserves the stored secret.
+
+When authentication is disabled, the control plane accepts Host headers that
+are loopback names, IP literals, or listed in `api.trusted_hosts`. A DNS name is
+rejected with `untrusted_host` unless configured, which prevents a
+DNS-rebinding page from reaching a loopback listener. Add a LAN or reverse-proxy
+hostname to `api.trusted_hosts` to use the unauthenticated Web UI through it.
 `GET /api/v1/settings` never returns the token value.
 
 When `api.require_auth = false`, API and Web UI requests do not require a token,
@@ -182,6 +199,11 @@ All paths in this section are under `/api/v1`, except the root `/health` alias.
 | GET | `/stats` | Global stats. |
 
 The root `/health` path is also available without the `/api/v1` prefix.
+
+While the library is restoring, `/` and `/index.html` serve a progress page and
+`GET /restore-progress` reports `status`, `phase`, and restoration counts.
+Other control paths keep the JSON 503 envelope and `Retry-After: 2`; `/live`
+remains available without the full API.
 
 `/stats` returns aggregate transfer counters plus a `scheduler` object for
 large-library diagnostics. Scheduler fields include managed and queued torrent
@@ -592,6 +614,10 @@ fetching the full list. Supported query parameters are:
 | `label` | Comma-separated labels; unlabeled torrents use `unlabeled`. |
 | `storage_root` | Comma-separated download roots; torrents without an explicit root use `default`. |
 | `performance` | Comma-separated buckets: `active`, `error`, `complete`, `transferring`, `has_peers`, `no_peers`, `stalled`, `unhealthy`. |
+| `name` | Case-insensitive name-only substring filter. |
+| `min_size`, `max_size` | Payload byte bounds; unresolved magnets are excluded when a positive minimum is set. |
+| `min_progress`, `max_progress` | Completion percent bounds. |
+| `min_ratio`, `max_ratio` | Ratio bounds. |
 | `min_peers`, `max_peers` | Filter by the greater of active peer workers and known peers. |
 | `min_down_rate`, `min_up_rate` | Filter by current byte/sec rates. |
 | `sort` | One of `name`, `state`, `health`, `health_score`, `progress`, `size`, `down_rate`, `up_rate`, `ratio`, `peers`, `added`, `completed`, or `queue`. |
@@ -1132,6 +1158,16 @@ delete-data option.
 
 `torrent-add` accepts magnet links via `filename` and base64 torrent metadata
 via `metainfo`. Remote HTTP/HTTPS torrent metadata URLs are rejected.
+
+Server-configured storage directories are authoritative by default.
+`torrent-add` ignores client-supplied `download_dir` / `download-dir` fields,
+`session-set` ignores `download_dir`, and `torrent-set` / `torrent-set-location`
+ignore `location`. Set
+`compatibility.transmission.allow_download_dir_override = true` to honor those
+fields. Session-level directory changes follow normal
+native configuration validation, including the rule that global storage paths
+cannot change while torrents depend on them. Directory fields returned by the
+adapter report the torrent's server-resolved completed-data directory.
 
 `torrent-add` and `torrent-set` additionally accept an optional native
 compatibility extension `profile`. A string selects a configured profile during

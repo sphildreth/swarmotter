@@ -967,3 +967,88 @@ async fn same_origin_websocket_upgrades_on_the_real_http_server() {
     server.abort();
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn unauthenticated_control_plane_rejects_dns_rebinding_hostnames() {
+    let mut config = Config::default();
+    config.network.mode = NetworkContainmentMode::Disabled;
+    config.api.require_auth = false;
+    config.api.trusted_hosts = vec!["swarm.local".into()];
+    let (state, _daemon) = fake_daemon::fake_state_with_config_and_daemon(config);
+    let app = app_router(state);
+
+    for (host, expected) in [
+        ("evil.example:9091", StatusCode::FORBIDDEN),
+        ("swarm.local:9091", StatusCode::OK),
+        ("127.0.0.1:9091", StatusCode::OK),
+        ("localhost:9091", StatusCode::OK),
+    ] {
+        let origin = format!("http://{host}");
+        let request = Request::builder()
+            .uri("/api/v1/version")
+            .header(header::HOST, host)
+            .header(header::ORIGIN, &origin)
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::empty())
+            .expect("host guard request must be valid");
+        let response = app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("host guard route must answer");
+        assert_eq!(response.status(), expected, "Host {host}");
+        if expected == StatusCode::FORBIDDEN {
+            let body = to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("host rejection body must be readable");
+            let json: serde_json::Value =
+                serde_json::from_slice(&body).expect("host rejection must be JSON");
+            assert_eq!(json["error"]["code"], "untrusted_host");
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_extractor_rejections_use_the_standard_envelope() {
+    let (state, _daemon, _hash) = test_context(AuthMode::Enabled).await;
+    let app = app_router(state);
+    for (content_type, body) in [("application/json", "{not-json"), ("text/plain", "{}")] {
+        let request = Request::builder()
+            .method("PUT")
+            .uri("/api/v1/session")
+            .header(header::HOST, HOST)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .body(Body::from(body))
+            .expect("extractor request must be valid");
+        let response = app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("extractor route must answer");
+        assert!(
+            matches!(
+                response.status(),
+                StatusCode::BAD_REQUEST
+                    | StatusCode::UNSUPPORTED_MEDIA_TYPE
+                    | StatusCode::UNPROCESSABLE_ENTITY
+            ),
+            "unexpected status {} for {content_type}",
+            response.status()
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json")
+        );
+        let body = to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("extractor rejection body must be readable");
+        let json: serde_json::Value =
+            serde_json::from_slice(&body).expect("extractor rejection must be JSON");
+        assert_eq!(json["success"], false);
+        assert_eq!(json["error"]["code"], "invalid_request");
+    }
+}

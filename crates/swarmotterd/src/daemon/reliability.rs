@@ -3,8 +3,8 @@
 //! Process liveness is independent of VPN availability. Each essential loop
 //! reports completed work; sleeping mapping leases report progress separately.
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 const STALL_LIMIT: Duration = Duration::from_secs(300);
 
@@ -12,10 +12,18 @@ pub(super) struct Reliability {
     progress: StdMutex<[Instant; 5]>,
     restoring_since_progress: StdMutex<Option<Instant>>,
     stopping: AtomicBool,
-    pub(super) restore_pieces: std::sync::atomic::AtomicUsize,
-    pub(super) restore_total: std::sync::atomic::AtomicUsize,
-    pub(super) restore_checked: std::sync::atomic::AtomicUsize,
+    pub(super) restore_pieces: AtomicUsize,
+    pub(super) restore_total: Arc<AtomicUsize>,
+    pub(super) restore_checked: Arc<AtomicUsize>,
+    restore_phase: AtomicU8,
 }
+
+pub(crate) const RESTORE_PHASE_LOADING: u8 = 0;
+pub(crate) const RESTORE_PHASE_RESTORING: u8 = 1;
+pub(crate) const RESTORE_PHASE_OWNERSHIP: u8 = 2;
+pub(crate) const RESTORE_PHASE_VERIFYING: u8 = 3;
+pub(crate) const RESTORE_PHASE_STARTING: u8 = 4;
+pub(crate) const RESTORE_PHASE_READY: u8 = 5;
 
 impl Default for Reliability {
     fn default() -> Self {
@@ -24,8 +32,9 @@ impl Default for Reliability {
             restoring_since_progress: StdMutex::new(None),
             stopping: AtomicBool::new(false),
             restore_pieces: Default::default(),
-            restore_total: Default::default(),
-            restore_checked: Default::default(),
+            restore_total: Arc::new(AtomicUsize::new(0)),
+            restore_checked: Arc::new(AtomicUsize::new(0)),
+            restore_phase: AtomicU8::new(RESTORE_PHASE_LOADING),
         }
     }
 }
@@ -37,6 +46,24 @@ impl DaemonRuntime {
             self.reliability.restore_total.load(Ordering::Relaxed),
             self.reliability.restore_pieces.load(Ordering::Relaxed),
         )
+    }
+
+    pub fn restore_phase(&self) -> &'static str {
+        match self.reliability.restore_phase.load(Ordering::Relaxed) {
+            RESTORE_PHASE_LOADING => "loading",
+            RESTORE_PHASE_RESTORING => "restoring",
+            RESTORE_PHASE_OWNERSHIP => "ownership",
+            RESTORE_PHASE_VERIFYING => "verifying",
+            RESTORE_PHASE_STARTING => "starting",
+            RESTORE_PHASE_READY => "ready",
+            _ => "restoring",
+        }
+    }
+
+    pub(super) fn set_restore_phase(&self, phase: u8) {
+        self.reliability
+            .restore_phase
+            .store(phase, Ordering::Relaxed);
     }
 
     pub(super) fn heartbeat(&self, task: usize) {
@@ -71,6 +98,10 @@ impl DaemonRuntime {
         if let Ok(mut last) = self.reliability.restoring_since_progress.lock() {
             *last = None;
         }
+    }
+
+    pub fn mark_restore_ready(&self) {
+        self.set_restore_phase(crate::daemon::reliability::RESTORE_PHASE_READY);
     }
 
     pub fn restore_live(&self) -> bool {

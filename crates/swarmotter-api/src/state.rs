@@ -7,10 +7,9 @@
 //! the API router. The API never creates torrent network sockets directly; it
 //! issues commands to the daemon which enforces network containment.
 
-use std::collections::BTreeMap;
-use std::hash::{Hash, Hasher};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use swarmotter_core::autopilot::{AutopilotConfig, AutopilotMode};
 use swarmotter_core::config::Config;
 use swarmotter_core::error::{CoreError, Result};
@@ -729,21 +728,65 @@ impl Default for TransmissionCompatState {
     }
 }
 
+/// Time a qBittorrent compatibility session remains valid after login.
+const QBITTORRENT_SESSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QbittorrentSession {
+    require_auth: bool,
+    auth_token: Option<String>,
+    expires_at: Instant,
+}
+
 /// Process-local state for the qBittorrent Web API compatibility adapter.
+///
+/// Sessions are random, expiring, revocable, and bound to the authentication
+/// generation (require-auth flag and API token) that issued them. Enabling
+/// authentication or rotating the token therefore invalidates old cookies.
 #[derive(Clone)]
 pub struct QbittorrentCompatState {
-    pub(crate) session_id: Arc<String>,
+    sessions: Arc<Mutex<HashMap<String, QbittorrentSession>>>,
 }
 
 impl QbittorrentCompatState {
     pub fn new() -> Self {
         Self {
-            session_id: Arc::new(generate_session_id()),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    pub fn session_id(&self) -> &str {
-        self.session_id.as_str()
+    pub async fn issue_session(&self, require_auth: bool, auth_token: Option<&str>) -> String {
+        let mut sessions = self.sessions.lock().await;
+        let now = Instant::now();
+        sessions.retain(|_, session| session.expires_at > now);
+        let id = generate_session_id();
+        sessions.insert(
+            id.clone(),
+            QbittorrentSession {
+                require_auth,
+                auth_token: auth_token.map(str::to_string),
+                expires_at: now + QBITTORRENT_SESSION_TTL,
+            },
+        );
+        id
+    }
+
+    pub async fn session_valid(
+        &self,
+        session_id: &str,
+        require_auth: bool,
+        auth_token: Option<&str>,
+    ) -> bool {
+        let mut sessions = self.sessions.lock().await;
+        let now = Instant::now();
+        sessions.retain(|_, session| session.expires_at > now);
+        sessions.get(session_id).is_some_and(|session| {
+            session.require_auth == require_auth && session.auth_token.as_deref() == auth_token
+        })
+    }
+
+    pub async fn revoke_session(&self, session_id: &str) {
+        self.sessions.lock().await.remove(session_id);
     }
 }
 
@@ -779,16 +822,29 @@ impl TransmissionIdCache {
 }
 
 fn generate_session_id() -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let marker = 0u8;
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    now.hash(&mut hasher);
-    std::process::id().hash(&mut hasher);
-    (&marker as *const u8 as usize).hash(&mut hasher);
-    format!("swarmotter-{:016x}", hasher.finish())
+    let mut bytes = [0u8; 32];
+    let filled = getrandom::fill(&mut bytes).is_ok();
+    if !filled {
+        // OS randomness failure is exceptional; preserve startup availability
+        // with a best-effort fallback and make the degradation loud.
+        let fallback = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+            ^ u128::from(std::process::id());
+        let encoded = format!("{fallback:032x}");
+        for (target, source) in bytes.iter_mut().zip(encoded.as_bytes()) {
+            *target = *source;
+        }
+        tracing::error!("OS randomness unavailable while creating compatibility session ID");
+    }
+    let mut out = String::with_capacity(43);
+    out.push_str("swarmotter-");
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 /// Build/version metadata.
@@ -818,3 +874,38 @@ pub fn _state_used(s: &SharedState) -> bool {
 // Suppress unused import in this module when some models aren't referenced yet.
 #[allow(unused_imports)]
 use swarmotter_core::models::torrent::TorrentState as _;
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn qbittorrent_sessions_are_random_revocable_and_bound_to_auth_generation() {
+        let state = QbittorrentCompatState::new();
+        let first = state.issue_session(false, None).await;
+        let second = state.issue_session(false, None).await;
+        assert_ne!(first, second);
+        assert!(first.starts_with("swarmotter-"));
+        assert!(state.session_valid(&first, false, None).await);
+        assert!(!state.session_valid(&first, true, Some("token")).await);
+
+        let authenticated = state.issue_session(true, Some("token")).await;
+        assert!(
+            state
+                .session_valid(&authenticated, true, Some("token"))
+                .await
+        );
+        assert!(
+            !state
+                .session_valid(&authenticated, true, Some("rotated"))
+                .await
+        );
+
+        state.revoke_session(&authenticated).await;
+        assert!(
+            !state
+                .session_valid(&authenticated, true, Some("token"))
+                .await
+        );
+    }
+}

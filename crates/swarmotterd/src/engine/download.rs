@@ -173,7 +173,7 @@ impl TorrentEngine {
 
         // Download loop: connect to peers, request missing pieces, write and
         // verify. Bounded by the configured per-torrent worker limit.
-        let mut bad_peers: HashMap<SocketAddr, Instant> = HashMap::new();
+        let mut bad_peers: HashMap<SocketAddr, PeerFailureState> = HashMap::new();
         let mut peer_backoff: HashMap<SocketAddr, Instant> = HashMap::new();
         let mut last_discovery_refresh = Instant::now();
         let mut candidate_cursor: usize = 0;
@@ -252,7 +252,7 @@ impl TorrentEngine {
             }
 
             let remaining = self.piece_selection.remaining(&have);
-            prune_peer_backoff(&mut bad_peers);
+            prune_peer_failure_backoff(&mut bad_peers);
             prune_peer_backoff(&mut peer_backoff);
             let (mut eligible, candidate_counts) = classify_peer_candidates(
                 &discovered,
@@ -377,7 +377,7 @@ impl TorrentEngine {
                     }
                     Err(e) => {
                         tracing::debug!(peer = %peer_addr.socket_addr(), error = %e, "peer failed; suppressing");
-                        backoff_failed_peer(&mut bad_peers, peer_addr.socket_addr());
+                        backoff_failed_peer_for_error(&mut bad_peers, peer_addr.socket_addr(), &e);
                     }
                 }
             }

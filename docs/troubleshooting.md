@@ -94,6 +94,14 @@ allow_ipv6 = true
 allow_ipv6 = true
 ```
 
+## Startup stays on the restoration page
+
+A large library can spend time validating ownership and verifying completed
+payloads before the API opens. The root page shows the current phase and
+counts. If the process exits instead of reaching ready, inspect the daemon log
+and run the state backup verification; do not bypass ownership validation or
+extend the watchdog threshold. See ADR-0094.
+
 ## Web UI shows `dns_not_constrained`
 
 This means strict containment was configured to validate DNS but DNS containment
@@ -106,8 +114,13 @@ that interface:
 resolvectl dns br0
 ```
 
-If this reports DNS servers for `br0`, current SwarmOtter builds allow torrent
-hostname resolution through that constrained path.
+If this reports DNS servers for `br0`, SwarmOtter can discover them for its
+contained DNS client. You can also set them explicitly:
+
+```toml
+[network]
+dns_servers = ["192.0.2.1"]
+```
 
 If DNS cannot be proven constrained and you still set:
 

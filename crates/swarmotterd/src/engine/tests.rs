@@ -1827,8 +1827,30 @@ fn peer_allowed_respects_ipv6_config() {
     assert!(engine.peer_allowed(&PeerAddr::from_socket_addr(
         "127.0.0.1:6881".parse().unwrap()
     )));
+    assert!(engine.peer_allowed(&PeerAddr::from_socket_addr(
+        "198.51.100.10:6881".parse().unwrap()
+    )));
     assert!(!engine.peer_allowed(&PeerAddr::from_socket_addr("127.0.0.1:0".parse().unwrap())));
+    assert!(!engine.peer_allowed(&PeerAddr::from_socket_addr(
+        "0.0.0.0:65535".parse().unwrap()
+    )));
+    assert!(!engine.peer_allowed(&PeerAddr::from_socket_addr(
+        "224.0.0.1:6881".parse().unwrap()
+    )));
+    assert!(!engine.peer_allowed(&PeerAddr::from_socket_addr(
+        "255.255.255.255:6881".parse().unwrap()
+    )));
     assert!(!engine.peer_allowed(&PeerAddr::from_socket_addr("[::1]:6881".parse().unwrap())));
+    assert!(!engine.peer_allowed(&PeerAddr::from_socket_addr("[::]:6881".parse().unwrap())));
+
+    let v6_engine = engine.with_allow_ipv6(true);
+    assert!(v6_engine.peer_allowed(&PeerAddr::from_socket_addr(
+        "[2001:db8::1]:6881".parse().unwrap()
+    )));
+    assert!(!v6_engine.peer_allowed(&PeerAddr::from_socket_addr("[::]:6881".parse().unwrap())));
+    assert!(!v6_engine.peer_allowed(&PeerAddr::from_socket_addr(
+        "[ff02::1]:6881".parse().unwrap()
+    )));
 }
 
 #[tokio::test]
@@ -2781,4 +2803,217 @@ async fn pieces_verified_during_a_checkpoint_remain_dirty() {
     tokio::time::advance(RESUME_CHECKPOINT_INTERVAL).await;
     assert!(engine.resume_checkpoint_due(false).await.is_some());
     std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn peer_source_provenance_is_bounded() {
+    use swarmotter_core::models::peer::PeerSource;
+    use swarmotter_core::peer::PeerAddr;
+
+    let mut state = EngineState::default();
+    let peers = (0..super::PEER_SOURCE_MAX_ENTRIES + 128).map(|port| PeerAddr {
+        ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        port: u16::try_from(port).unwrap(),
+    });
+    state.record_peer_sources(peers, PeerSource::Dht);
+    assert_eq!(state.peer_sources.len(), super::PEER_SOURCE_MAX_ENTRIES);
+}
+
+struct MultiTierBinder {
+    tier1_body: Vec<u8>,
+    tier2_body: Vec<u8>,
+    requested_urls: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl NetworkBinder for MultiTierBinder {
+    async fn connect_peer(&self, _addr: SocketAddr) -> Result<tokio::net::TcpStream> {
+        Err(CoreError::Internal("unused in multi-tier test".into()))
+    }
+
+    async fn http_get(&self, url: &str) -> Result<swarmotter_core::net::HttpResponse> {
+        self.requested_urls.lock().unwrap().push(url.to_string());
+        let body = if url.contains("tier1.example") {
+            self.tier1_body.clone()
+        } else {
+            self.tier2_body.clone()
+        };
+        Ok(swarmotter_core::net::HttpResponse {
+            status: 200,
+            body,
+            final_url: url.into(),
+            content_range: None,
+            etag: None,
+            last_modified: None,
+            content_type: None,
+            retry_after_seconds: None,
+        })
+    }
+
+    async fn resolve_host(&self, host: &str, port: u16) -> Result<SocketAddr> {
+        Ok(SocketAddr::new(
+            host.parse()
+                .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            port,
+        ))
+    }
+
+    async fn udp_socket(&self) -> Result<Box<dyn ContainedUdpSocket>> {
+        Err(CoreError::Internal("unused in multi-tier test".into()))
+    }
+
+    async fn bind_peer_listener(&self, _port: u16) -> Result<Box<dyn PeerListener>> {
+        Err(CoreError::Internal("unused in multi-tier test".into()))
+    }
+
+    fn traffic_allowed(&self) -> bool {
+        true
+    }
+}
+
+fn compact_tracker_body(peers: &[([u8; 4], u16)], complete: u64, incomplete: u64) -> Vec<u8> {
+    let mut compact = Vec::new();
+    for (ip, port) in peers {
+        compact.extend_from_slice(ip);
+        compact.extend_from_slice(&port.to_be_bytes());
+    }
+    let mut body = Vec::new();
+    body.extend_from_slice(b"d");
+    body.extend_from_slice(format!("8:completei{complete}e").as_bytes());
+    body.extend_from_slice(format!("10:incompletei{incomplete}e").as_bytes());
+    body.extend_from_slice(b"8:intervali1800e5:peers");
+    body.extend_from_slice(format!("{}:", compact.len()).as_bytes());
+    body.extend_from_slice(&compact);
+    body.extend_from_slice(b"e");
+    body
+}
+
+#[tokio::test]
+async fn public_multi_tier_torrent_announces_all_tiers_even_when_tier_zero_is_empty() {
+    let bytes = build_single_file_torrent("pub.bin", b"0123456789abcdef", 8, None, false);
+    let mut meta = swarmotter_core::meta::parse_torrent(&bytes).unwrap();
+    meta.private = false;
+    let binder = Arc::new(MultiTierBinder {
+        tier1_body: compact_tracker_body(&[], 0, 0),
+        tier2_body: compact_tracker_body(&[([1, 2, 3, 4], 6881)], 1, 0),
+        requested_urls: std::sync::Mutex::new(Vec::new()),
+    });
+    let state = Arc::new(Mutex::new(EngineState::default()));
+    let (_tx, rx) = tokio::sync::mpsc::channel(1);
+    let engine = TorrentEngine::new(
+        meta,
+        PathBuf::from("/tmp"),
+        [0u8; 20],
+        binder.clone(),
+        state,
+        rx,
+        vec![],
+        6881,
+    );
+
+    let tiers = vec![
+        vec!["http://tier1.example/announce".to_string()],
+        vec!["http://tier2.example/announce".to_string()],
+    ];
+    let outcome = engine
+        .announce_tracker_tiers(
+            PeerInfoHash::from_bytes([0x11; 20]),
+            tiers,
+            0,
+            0,
+            16,
+            AnnounceEvent::Started,
+        )
+        .await;
+
+    assert!(outcome.ok);
+    assert_eq!(outcome.peers.len(), 1);
+    assert_eq!(outcome.peers[0].ip.to_string(), "1.2.3.4");
+    let urls = binder.requested_urls.lock().unwrap();
+    assert!(urls.iter().any(|u| u.contains("tier1.example")));
+    assert!(urls.iter().any(|u| u.contains("tier2.example")));
+}
+
+#[tokio::test]
+async fn private_multi_tier_torrent_stops_after_first_successful_tier() {
+    let bytes = build_single_file_torrent("priv.bin", b"0123456789abcdef", 8, None, false);
+    let mut meta = swarmotter_core::meta::parse_torrent(&bytes).unwrap();
+    meta.private = true;
+    let binder = Arc::new(MultiTierBinder {
+        tier1_body: compact_tracker_body(&[], 0, 0),
+        tier2_body: compact_tracker_body(&[([1, 2, 3, 4], 6881)], 1, 0),
+        requested_urls: std::sync::Mutex::new(Vec::new()),
+    });
+    let state = Arc::new(Mutex::new(EngineState::default()));
+    let (_tx, rx) = tokio::sync::mpsc::channel(1);
+    let engine = TorrentEngine::new(
+        meta,
+        PathBuf::from("/tmp"),
+        [0u8; 20],
+        binder.clone(),
+        state,
+        rx,
+        vec![],
+        6881,
+    );
+
+    let tiers = vec![
+        vec!["http://tier1.example/announce".to_string()],
+        vec!["http://tier2.example/announce".to_string()],
+    ];
+    let outcome = engine
+        .announce_tracker_tiers(
+            PeerInfoHash::from_bytes([0x22; 20]),
+            tiers,
+            0,
+            0,
+            16,
+            AnnounceEvent::Started,
+        )
+        .await;
+
+    assert!(outcome.ok);
+    assert!(outcome.peers.is_empty());
+    let urls = binder.requested_urls.lock().unwrap();
+    assert!(urls.iter().any(|u| u.contains("tier1.example")));
+    assert!(!urls.iter().any(|u| u.contains("tier2.example")));
+}
+
+#[test]
+fn peer_failure_backoff_scales_exponentially_and_resists_repeated_discovery_resets() {
+    let addr: SocketAddr = "198.51.100.42:6881".parse().unwrap();
+    let peer = PeerAddr::from_socket_addr(addr);
+    let mut bad_peers = HashMap::new();
+
+    backoff_failed_peer(&mut bad_peers, addr);
+    assert_eq!(bad_peers[&addr].failures, 1);
+    assert!(peer_is_failed_backed_off(&bad_peers, addr));
+
+    // First discovery refresh grants one immediate retry without erasing failure count.
+    reset_failure_backoff_for_discovered(&[peer], &mut bad_peers);
+    assert!(!peer_is_failed_backed_off(&bad_peers, addr));
+    assert_eq!(bad_peers[&addr].failures, 1);
+
+    // Second failure doubles backoff and blocks subsequent discovery resets.
+    let before_second = Instant::now();
+    backoff_failed_peer(&mut bad_peers, addr);
+    assert_eq!(bad_peers[&addr].failures, 2);
+    assert!(bad_peers[&addr].until >= before_second + PEER_FAILURE_BACKOFF * 2);
+
+    reset_failure_backoff_for_discovered(&[peer], &mut bad_peers);
+    assert!(peer_is_failed_backed_off(&bad_peers, addr));
+
+    // Self-connection immediately jumps to maximum backoff.
+    let self_addr: SocketAddr = "198.51.100.99:36904".parse().unwrap();
+    backoff_failed_peer_for_error(
+        &mut bad_peers,
+        self_addr,
+        &CoreError::Internal("self connection detected by matching peer id".into()),
+    );
+    assert!(
+        bad_peers[&self_addr].until
+            >= Instant::now() + PEER_FAILURE_MAX_BACKOFF - Duration::from_secs(2)
+    );
+    reset_failure_backoff_for_discovered(&[PeerAddr::from_socket_addr(self_addr)], &mut bad_peers);
+    assert!(peer_is_failed_backed_off(&bad_peers, self_addr));
 }

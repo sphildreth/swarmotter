@@ -233,15 +233,15 @@ async fn dispatch(state: &SharedState, cfg: &Config, request: &RpcRequest) -> Rp
         "session_stats" => session_stats(state).await,
         "session_close" => Ok(Value::Object(Map::new())),
         "torrent_get" => torrent_get(state, request).await,
-        "torrent_add" => torrent_add(state, request).await,
+        "torrent_add" => torrent_add(state, cfg, request).await,
         "torrent_remove" => torrent_remove(state, request).await,
         "torrent_start" => torrent_action(state, request, TorrentAction::Resume).await,
         "torrent_start_now" => torrent_action(state, request, TorrentAction::StartNow).await,
         "torrent_stop" => torrent_action(state, request, TorrentAction::Stop).await,
         "torrent_verify" => torrent_action(state, request, TorrentAction::Recheck).await,
         "torrent_reannounce" => torrent_action(state, request, TorrentAction::Reannounce).await,
-        "torrent_set" => torrent_set(state, request).await,
-        "torrent_set_location" => torrent_set_location(state, request).await,
+        "torrent_set" => torrent_set(state, cfg, request).await,
+        "torrent_set_location" => torrent_set_location(state, cfg, request).await,
         "torrent_rename_path" => torrent_rename_path(state, request).await,
         "queue_move_top" => torrent_action(state, request, TorrentAction::QueueTop).await,
         "queue_move_up" => torrent_action(state, request, TorrentAction::QueueUp).await,
@@ -308,7 +308,7 @@ async fn session_get(state: &SharedState, cfg: &Config, request: &RpcRequest) ->
             )),
             "rpc_version" => json!(17),
             "rpc_version_minimum" => json!(1),
-            "rpc_version_semver" => json!("6.0.0"),
+            "rpc_version_semver" => json!("5.3.0"),
             "session_id" => json!(state.transmission.session_id()),
             "download_dir" => json!(default_download_dir),
             "download_dir_free_space" => json!(stats.free_space.unwrap_or(0)),
@@ -361,6 +361,15 @@ async fn session_set(state: &SharedState, cfg: &Config, request: &RpcRequest) ->
     let mut queue = cfg.queue.clone();
     let mut seeding = cfg.seeding.clone();
     let mut changed = false;
+    let download_dir_override = if cfg.compatibility.transmission.allow_download_dir_override {
+        let dir = string_arg(&args, &["download_dir", "download-dir"]);
+        if dir.as_deref().is_some_and(|value| value.trim().is_empty()) {
+            return Err(RpcFailure::invalid("download_dir must not be empty"));
+        }
+        dir
+    } else {
+        None
+    };
 
     if let Some(limit) = u64_arg(&args, &["speed_limit_down", "speed-limit-down"]) {
         bandwidth.global_download = kib_to_bytes(limit);
@@ -428,7 +437,18 @@ async fn session_set(state: &SharedState, cfg: &Config, request: &RpcRequest) ->
         }
     }
 
-    if changed {
+    if let Some(download_dir) = download_dir_override {
+        let mut next = cfg.clone();
+        next.bandwidth = bandwidth;
+        next.queue = queue;
+        next.seeding = seeding;
+        next.storage.download_dir = Some(download_dir);
+        state
+            .daemon
+            .replace_config(next)
+            .await
+            .map_err(RpcFailure::from_core)?;
+    } else if changed {
         state
             .daemon
             .update_settings(crate::state::SettingsPatch {
@@ -517,9 +537,17 @@ async fn torrent_get(state: &SharedState, request: &RpcRequest) -> RpcResult<Val
     Ok(Value::Object(out))
 }
 
-async fn torrent_add(state: &SharedState, request: &RpcRequest) -> RpcResult<Value> {
+async fn torrent_add(state: &SharedState, cfg: &Config, request: &RpcRequest) -> RpcResult<Value> {
     let args = request.args();
-    let download_dir = string_arg(&args, &["download_dir", "download-dir"]);
+    // Storage directories are server configuration unless the operator opted
+    // in. Compatible clients commonly send download-dir on every add; ignoring
+    // it avoids creating per-torrent overrides that diverge from daemon mounts.
+    let download_dir = cfg
+        .compatibility
+        .transmission
+        .allow_download_dir_override
+        .then(|| string_arg(&args, &["download_dir", "download-dir"]))
+        .flatten();
     let labels = string_array_arg(&args, &["labels"]).unwrap_or_default();
     let profile = optional_profile_arg(&args)?.unwrap_or(None);
     let paused = bool_arg(&args, &["paused"]);
@@ -528,7 +556,7 @@ async fn torrent_add(state: &SharedState, request: &RpcRequest) -> RpcResult<Val
     // whether this new torrent starts; an explicit boolean remains
     // authoritative.
     let add_options = AddTorrentOptions::request(
-        download_dir.clone(),
+        download_dir,
         paused.unwrap_or(false),
         paused.is_some(),
         profile,
@@ -599,14 +627,15 @@ async fn torrent_add(state: &SharedState, request: &RpcRequest) -> RpcResult<Val
         .await
         .ok_or_else(|| RpcFailure::invalid("added torrent was not found"))?;
     let id = id_for_summary(state, &summary).await;
+    let download_dir = effective_download_dir(state, &summary).await;
     let object = json!({
         "id": id,
         "name": summary.name,
         "hash_string": summary.info_hash.to_locator(),
         "hashString": summary.info_hash.to_locator(),
         "status": transmission_status(summary.state),
-        "download_dir": summary.download_dir.clone().unwrap_or_default(),
-        "downloadDir": summary.download_dir.clone().unwrap_or_default(),
+        "download_dir": download_dir,
+        "downloadDir": download_dir,
         "percent_done": clamped_progress(&summary),
         "percentDone": clamped_progress(&summary),
         "labels": summary.labels,
@@ -687,8 +716,12 @@ async fn torrent_action(
     Ok(Value::Object(Map::new()))
 }
 
-async fn torrent_set(state: &SharedState, request: &RpcRequest) -> RpcResult<Value> {
+async fn torrent_set(state: &SharedState, cfg: &Config, request: &RpcRequest) -> RpcResult<Value> {
     let args = request.args();
+    let allow_download_dir_override = cfg.compatibility.transmission.allow_download_dir_override;
+    let location = allow_download_dir_override
+        .then(|| string_arg(&args, &["location"]))
+        .flatten();
     let profile = optional_profile_arg(&args)?;
     let summaries = selected_summaries(state, &args).await?;
     for summary in summaries {
@@ -707,7 +740,7 @@ async fn torrent_set(state: &SharedState, request: &RpcRequest) -> RpcResult<Val
                 .await
                 .map_err(RpcFailure::from_core)?;
         }
-        if let Some(location) = string_arg(&args, &["location"]) {
+        if let Some(location) = location.clone() {
             state
                 .daemon
                 .move_data(&hash, location)
@@ -747,10 +780,17 @@ async fn torrent_set(state: &SharedState, request: &RpcRequest) -> RpcResult<Val
     Ok(Value::Object(Map::new()))
 }
 
-async fn torrent_set_location(state: &SharedState, request: &RpcRequest) -> RpcResult<Value> {
+async fn torrent_set_location(
+    state: &SharedState,
+    cfg: &Config,
+    request: &RpcRequest,
+) -> RpcResult<Value> {
     let args = request.args();
     let location =
         string_arg(&args, &["location"]).ok_or_else(|| RpcFailure::invalid("location required"))?;
+    if !cfg.compatibility.transmission.allow_download_dir_override {
+        return Ok(Value::Object(Map::new()));
+    }
     let summaries = selected_summaries(state, &args).await?;
     for summary in summaries {
         state
@@ -947,10 +987,14 @@ struct TorrentFieldContext {
     files: Option<Vec<TorrentFile>>,
     trackers: Option<Vec<TrackerInfo>>,
     peers: Option<Vec<Peer>>,
+    download_dir: String,
 }
 
 impl TorrentFieldContext {
     async fn load(state: &SharedState, summary: &TorrentSummary, fields: &[String]) -> Self {
+        let needs_download_dir = fields
+            .iter()
+            .any(|field| normalize_key(field).as_str() == "download_dir");
         let needs_files = fields.iter().any(|field| {
             matches!(
                 normalize_key(field).as_str(),
@@ -989,8 +1033,26 @@ impl TorrentFieldContext {
             } else {
                 None
             },
+            download_dir: if needs_download_dir {
+                effective_download_dir(state, summary).await
+            } else {
+                String::new()
+            },
         }
     }
+}
+
+/// Return the server-resolved completed-data directory for a torrent. This
+/// mirrors native policy resolution and never reflects a Transmission client's
+/// requested directory.
+async fn effective_download_dir(state: &SharedState, summary: &TorrentSummary) -> String {
+    state
+        .daemon
+        .torrent_policy(&summary.info_hash)
+        .await
+        .and_then(|policy| policy.download_dir.value)
+        .or_else(|| summary.download_dir.clone())
+        .unwrap_or_default()
 }
 
 fn torrent_field_value(
@@ -1054,7 +1116,7 @@ fn torrent_field_value(
             String::new()
         }),
         "labels" => json!(summary.labels),
-        "download_dir" => json!(summary.download_dir.clone().unwrap_or_default()),
+        "download_dir" => json!(ctx.download_dir.clone()),
         "download_limit" => json!(bytes_to_kib(summary.download_limit)),
         "download_limited" => json!(summary.download_limit > 0),
         "upload_limit" => json!(bytes_to_kib(summary.upload_limit)),
@@ -1420,8 +1482,28 @@ fn json_response(status: StatusCode, value: Value) -> Response {
 
 fn value_arg<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a Value> {
     let object = args.as_object()?;
-    keys.iter()
-        .find_map(|key| object.get(*key).or_else(|| object.get(&normalize_key(key))))
+    keys.iter().find_map(|key| {
+        object
+            .get(*key)
+            .or_else(|| object.get(&normalize_key(key)))
+            .or_else(|| object.get(&camel_key(key)))
+    })
+}
+
+fn camel_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    let mut upper = false;
+    for c in key.chars() {
+        if c == '-' || c == '_' {
+            upper = true;
+        } else if upper {
+            out.extend(c.to_uppercase());
+            upper = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn string_arg(args: &Value, keys: &[&str]) -> Option<String> {
@@ -1590,6 +1672,24 @@ fn renamed_path(old_path: &str, new_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camel_case_mutation_arguments_are_recognized() {
+        let args = json!({
+            "downloadLimit": 123,
+            "downloadLimited": true,
+            "trackerAdd": ["https://tracker.example/announce"],
+        });
+        assert_eq!(
+            value_arg(&args, &["download_limit"]).and_then(Value::as_u64),
+            Some(123)
+        );
+        assert_eq!(
+            value_arg(&args, &["download_limited"]).and_then(Value::as_bool),
+            Some(true)
+        );
+        assert!(value_arg(&args, &["tracker_add"]).is_some());
+    }
 
     #[test]
     fn normalize_supports_transmission_key_styles() {

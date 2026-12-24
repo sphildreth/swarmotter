@@ -300,6 +300,13 @@ payload data.
 
 Remote HTTP/HTTPS torrent URL fetching is not supported through this endpoint.
 
+Storage directories are server configuration for this adapter by default.
+`torrent-add` ignores client `download-dir` / `download_dir` fields,
+`session-set` ignores `download_dir`, and `location` fields in `torrent-set` or
+`torrent-set-location` are ignored. Set
+`compatibility.transmission.allow_download_dir_override = true` to honor those
+fields explicitly.
+
 ## Optional qBittorrent-compatible endpoint
 
 SwarmOtter can also expose an optional qBittorrent-compatible endpoint at

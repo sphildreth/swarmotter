@@ -114,6 +114,11 @@ pub struct TransmissionCompatibilityConfig {
     /// Enable the Transmission RPC compatibility adapter at `/transmission/rpc`.
     #[serde(default)]
     pub enabled: bool,
+    /// Allow Transmission compatibility requests to set per-torrent download
+    /// directories and relocate payloads. When false (the default), the
+    /// adapter ignores directory fields and uses server configuration.
+    #[serde(default)]
+    pub allow_download_dir_override: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -134,6 +139,12 @@ pub struct ApiConfig {
     /// Whether the API requires authentication.
     #[serde(default)]
     pub require_auth: bool,
+    /// Additional Host authorities accepted by the unauthenticated control
+    /// plane. Loopback names and IP-literal hosts are always accepted; this
+    /// list is for LAN DNS names or reverse-proxy host names. It has no effect
+    /// when authentication is enabled.
+    #[serde(default)]
+    pub trusted_hosts: Vec<String>,
     /// Maximum accepted request body size for API requests.
     #[serde(default = "default_max_request_body_bytes")]
     pub max_request_body_bytes: usize,
@@ -153,12 +164,13 @@ impl Default for ApiConfig {
             bind_address: default_api_bind(),
             auth_token: None,
             require_auth: false,
+            trusted_hosts: Vec::new(),
             max_request_body_bytes: default_max_request_body_bytes(),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StorageConfig {
     #[serde(default)]
@@ -657,6 +669,13 @@ impl Config {
                 "api.max_request_body_bytes must be > 0".into(),
             ));
         }
+        for host in &self.api.trusted_hosts {
+            if normalize_trusted_host(host).is_none() {
+                return Err(CoreError::InvalidConfig(format!(
+                    "api.trusted_hosts contains an invalid Host authority: {host:?}"
+                )));
+            }
+        }
         if self.logging.level.trim().is_empty() {
             return Err(CoreError::InvalidConfig(
                 "logging.level must not be empty".into(),
@@ -853,6 +872,57 @@ fn apply_override(root: &mut toml::Value, path: &[&str], value: &str) {
     apply_override(entry, &path[1..], value);
 }
 
+/// Normalize a configured or request `Host` authority for comparison.
+///
+/// Accepts `name`, `name:port`, `1.2.3.4`, `[2001:db8::1]`, and
+/// `[2001:db8::1]:9091`. Returns the lower-case host (without port/brackets).
+/// Paths, user information, whitespace, queries, fragments, and malformed
+/// ports are rejected. Port numbers are validated but not used for matching
+/// because a reverse proxy may rewrite the public port.
+pub fn normalize_trusted_host(value: &str) -> Option<String> {
+    let value = value.trim().trim_end_matches('.');
+    if value.is_empty()
+        || value
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || matches!(byte, b'/' | b'@' | b'?' | b'#'))
+    {
+        return None;
+    }
+    if let Ok(ip) = value.parse::<std::net::IpAddr>() {
+        return Some(ip.to_string());
+    }
+    let (host, port) = if let Some(rest) = value.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        let port = match after.strip_prefix(':') {
+            Some(port) if !port.is_empty() => Some(port.parse::<u16>().ok()?),
+            Some(_) => return None,
+            None if after.is_empty() => None,
+            None => return None,
+        };
+        (host, port)
+    } else {
+        match value.rsplit_once(':') {
+            Some((host, port)) if !host.contains(':') => (host, Some(port.parse::<u16>().ok()?)),
+            Some(_) => return None,
+            None => (value, None),
+        }
+    };
+    let _ = port;
+    if host.is_empty() {
+        return None;
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Some(host.to_ascii_lowercase());
+    }
+    if host.contains(':') || host.len() > 253 {
+        return None;
+    }
+    if host.split('.').any(|label| label.is_empty()) {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -875,6 +945,7 @@ mod tests {
         assert!(cfg.logging.file);
         assert!(!cfg.torrent.selfish);
         assert!(!cfg.compatibility.transmission.enabled);
+        assert!(!cfg.compatibility.transmission.allow_download_dir_override);
         assert!(matches!(
             cfg.autopilot.mode,
             crate::autopilot::AutopilotMode::Act
@@ -1270,12 +1341,14 @@ mode = "disabled"
 
 [compatibility.transmission]
 enabled = true
+allow_download_dir_override = true
 
 [compatibility.qbittorrent]
 enabled = true
 "#;
         let cfg = Config::from_toml_str(toml).unwrap();
         assert!(cfg.compatibility.transmission.enabled);
+        assert!(cfg.compatibility.transmission.allow_download_dir_override);
         assert!(cfg.compatibility.qbittorrent.enabled);
 
         let cfg = Config::default();
@@ -1286,12 +1359,17 @@ enabled = true
                 "true".into(),
             ),
             (
+                "SWARMOTTER_COMPATIBILITY__TRANSMISSION__ALLOW_DOWNLOAD_DIR_OVERRIDE".into(),
+                "true".into(),
+            ),
+            (
                 "SWARMOTTER_COMPATIBILITY__QBITTORRENT__ENABLED".into(),
                 "true".into(),
             ),
         ];
         let cfg = cfg.apply_env_overrides(&env).unwrap();
         assert!(cfg.compatibility.transmission.enabled);
+        assert!(cfg.compatibility.transmission.allow_download_dir_override);
         assert!(cfg.compatibility.qbittorrent.enabled);
     }
 
@@ -1578,5 +1656,44 @@ mode = "disabled"
     fn rejects_unknown_top_level_and_nested_fields() {
         assert!(Config::from_toml_str("bandwith = {}\n").is_err());
         assert!(Config::from_toml_str("[network]\nvalidate_routes = true\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod hardening_config_tests {
+    use super::*;
+
+    #[test]
+    fn trusted_hosts_and_dns_servers_are_validated() {
+        let cfg = Config::from_toml_str(
+            r#"
+[network]
+mode = "disabled"
+dns_servers = ["192.0.2.53", "192.0.2.54:5353"]
+
+[api]
+trusted_hosts = ["swarmotter.lan:9091", "[::1]:9091"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.network.dns_servers.len(), 2);
+        assert_eq!(cfg.api.trusted_hosts.len(), 2);
+
+        let invalid = Config::from_toml_str(
+            r#"
+[network]
+mode = "disabled"
+dns_servers = ["not-an-ip"]
+
+[api]
+trusted_hosts = ["https://bad.example/path"]
+"#,
+        );
+        assert!(invalid.is_err());
+        assert_eq!(
+            normalize_trusted_host("SwarmOtter.LAN."),
+            Some("swarmotter.lan".into())
+        );
+        assert!(normalize_trusted_host("a/b").is_none());
     }
 }

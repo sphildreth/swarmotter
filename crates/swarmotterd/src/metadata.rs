@@ -260,7 +260,13 @@ async fn fetch_metadata_with_goal(
     for transport in transports {
         match fetch_metadata_via_transport(context, transport, handshake, goal, peer).await {
             Ok(metadata) => return Ok(metadata),
-            Err(e) => last_error = Some(e),
+            Err(e) => {
+                if matches!(&e, CoreError::Internal(msg) if msg.contains("self connection detected"))
+                {
+                    return Err(e);
+                }
+                last_error = Some(e);
+            }
         }
     }
     Err(last_error
@@ -400,6 +406,11 @@ async fn fetch_metadata_over_stream(
             (remote.peer_id, remote.supports_extensions())
         }
     };
+    if remote_peer_id == local_peer_id {
+        return Err(CoreError::Internal(
+            "self connection detected by matching peer id".into(),
+        ));
+    }
     let decision = peer_filter.admit_client_id(&remote_peer_id);
     if !decision.is_allowed() {
         tracing::info!(

@@ -64,6 +64,8 @@ feature completion and acceptance criteria, not by time estimates.
   parsing; bounded local eMule/PeerGuardian imports; manual-ban and peer-ID
   prefix decisions; and fail-closed compile failure behavior.
 - Network containment validation logic.
+- Random-input parser smoke coverage (`parser_smoke`) for bencoded metainfo,
+  magnet, and feed parsers; CI runs it with the normal test suite.
 - SOCKS5 TCP proxy framing and policy: no-auth and RFC 1929 negotiation,
   domain-form remote DNS, IP-literal peer targets, malformed/refused replies,
   proxy-host-only contained resolution, credential bounds, and rejection of
@@ -314,7 +316,7 @@ transition.
 | Contained NAT-PMP and UPnP | Every discovery, mapping, renewal, deletion, description, and SOAP operation uses `NetworkBinder`. NAT-PMP accepts only a bounded, correlated response; automatic gateway discovery is limited to the configured interface. SSDP discovery accepts an HTTP literal-IP `LOCATION` only from its responder, and the description control URL remains on that IP and origin without redirects. A configured direct control URL remains explicit and contained. | `nat_pmp_wire_messages_require_matching_confirmed_ports`, `nat_pmp_exchange_uses_only_the_contained_udp_binder`, `ssdp_location_and_soap_body_are_bounded_and_protocol_specific`, and `ssdp_discovery_rejects_location_and_control_url_ssrf_targets`. |
 | Mapping lifecycle | A confirmed TCP mapping reports protocol, ports, gateway diagnostic, attempt and lease timestamps; the daemon renews before expiry and performs best-effort release only through the binder that established it. Configuration changes, a closed containment gate, or a router failure must not create a fallback route or alter torrent scheduling. | `mapping_status_is_blocked_without_a_contained_path`, `runtime_refuses_mapping_before_any_uncontained_binder_operation`, daemon lifecycle tests with a controlled binder, and native status/refresh integration coverage. |
 | Listener reachability | The operator endpoint receives the documented listener parameters through the contained HTTP path; compatible response variants map to open/closed/error/timeout, a fresh result is cached, and the endpoint is never contacted through a default route. A failed, timed-out, or blocked test remains informational. An enabled test is forced after mapping success without making either result authoritative for the other. | `endpoint_parameters_preserve_operator_query_and_parse_compatible_results`, `uses_contained_binder_and_caches_operator_endpoint_result`, `blocked_containment_is_informational_and_never_falls_back`, and `native_health_and_port_test_routes_expose_opt_in_unknown_result`. |
-| API, Web UI, and automation adapters | Network health carries additive mapping and test snapshots; native refresh/test controls and their live events update the Network view without exposing endpoint URLs. qBittorrent category/profile, lifecycle, and inspection operations plus Transmission profile/status and `port-test` RPC flows reuse native authentication, authorization, persistence, and containment boundaries. | `native_router_mapping_routes_expose_opt_in_pending_status`, `node crates/swarmotter-web/tests/port-mapping.test.mjs`, `node crates/swarmotter-web/tests/port-test.test.mjs`, `qbittorrent_categories_profiles_and_lifecycle_inspection_flow`, and `transmission_profile_add_set_and_status_flow`. |
+| API, Web UI, and automation adapters | Network health carries additive mapping and test snapshots; native refresh/test controls and their live events update the Network view without exposing endpoint URLs. qBittorrent category/profile, lifecycle, and inspection operations plus Transmission profile/status and `port-test` RPC flows reuse native authentication, authorization, persistence, and containment boundaries. Transmission directory fields and location mutations are ignored by default and honored only when `compatibility.transmission.allow_download_dir_override = true`. | `native_router_mapping_routes_expose_opt_in_pending_status`, `node crates/swarmotter-web/tests/port-mapping.test.mjs`, `node crates/swarmotter-web/tests/port-test.test.mjs`, `qbittorrent_categories_profiles_and_lifecycle_inspection_flow`, `transmission_profile_add_set_and_status_flow`, `transmission_rpc_never_overrides_server_storage_directories`, and `transmission_rpc_allows_storage_overrides_when_explicitly_enabled`. |
 
 ### Network containment tests
 
@@ -344,6 +346,17 @@ transition.
   `blocked_fail_closed` through the production control API.
 - Config matrix (ADR-0051): omitted table/file, strict with path, explicit
   disabled, partial network table, env override, and `--check-config`.
+- Contained DNS (ADR-0091): a local UDP DNS fixture proves `resolve_host` uses
+  binder sockets and parses A answers; missing servers fail closed; explicit
+  `network.dns_servers` bypasses host resolver discovery.
+- Host allowlisting (ADR-0091): a same-origin `Origin`/`Host` for an attacker
+  DNS name is rejected on the unauthenticated control plane, while loopback,
+  IP-literal, and `api.trusted_hosts` forms are accepted.
+- Probe cache (ADR-0091): repeated policy checks call the injected probe once
+  per bounded interval, and a configuration replacement invalidates the cache.
+- Source-only pinning (ADR-0091): a real loopback connection succeeds when the
+  source address is resolved to its owning interface and fails closed when the
+  owning device is undiscoverable.
 - Privileged Linux namespace transition (ADR-0051):
   `scripts/test-network-containment-transition.sh` creates two temporary
   PID-qualified namespaces joined by a veth pair with no default route. It
@@ -357,7 +370,38 @@ transition.
   `SO_BINDTODEVICE`, while the tracker, seed, generator, and curl clients have
   no capabilities.
 
+### Large-library ownership and restoration tests
+
+- Indexed ownership validation is collision-equivalent to the old pairwise
+  check for exact, ancestor/descendant, payload/resume, and same-owner entries
+  between conflicting different-owner claims (`indexed_ownership_validation_*`).
+- The generated 3,257-torrent/22,404-file benchmark exercises the old pairwise
+  and indexed paths with the same fixture; the full startup ownership build is
+  measured separately (`ownership_bench`,
+  `benchmark_startup_ownership_validation_large_library`).
+- Large per-torrent path snapshots (22,404 files) validate without the previous
+  quadratic per-file scan.
+- RSS-only replacements skip the unchanged ownership ledger, while any storage
+  or profile change still scans and rejects conflicts. A rejected replacement
+  leaves the runtime and persisted config file unchanged.
+- A multi-thread runtime test holds a large library while issuing control reads
+  during an RSS save and during storage validation, proving independent API
+  reads stay responsive.
+- The startup gate serves HTML for `/` and `/index.html`, exposes phase/count
+  progress on `/restore-progress`, and preserves JSON 503 plus `Retry-After`
+  for API paths.
+
 ### Storage tests
+
+- Trash failure atomicity (ADR-0093): an injected persistence failure rolls the
+  payload back and preserves the live record; a failed rollback retains the
+  entry instead of deleting it; trash apply stops writers before moving.
+- Reset serialization (ADR-0093): reset holds the storage-ownership lock,
+  deletes before clearing runtime state, and preserves the master pause switch.
+- Symlink safety: payload opens reject a symlinked path and a symlink target is
+  not modified.
+- uTP backpressure (ADR-0092): a delayed sink receives a multi-megabyte stream
+  in full while the producer queue applies backpressure.
 
 - Fast resume.
 - Concurrent magnet resolution, preview and save across restart, including

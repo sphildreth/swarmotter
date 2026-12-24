@@ -193,6 +193,19 @@ origin-form targets and exact Host authorities. One logical timeout spans
 redirects and the decoded body, while decoded tracker bodies and exact webseed
 ranges have independent hard caps.
 
+`swarmotter-core::net::dns` sends hostname queries over the same contained UDP
+sockets, with a contained TCP fallback for truncated responses. The binder
+selects explicit `network.dns_servers`, non-loopback `resolv.conf` servers, or
+systemd-resolved link DNS and fails closed when none can be used. The OS
+resolver is limited to a current network namespace or explicit `mode =
+"disabled"`. Source-only configurations pin the source address's owning device.
+A bounded policy cache avoids per-connection/message probe subprocesses while
+the live gate remains authoritative (ADR-0091). Inbound seeding enforces a
+128 KiB block cap and a listener session ceiling independent of `max_peers`;
+the uTP stream adapter applies bounded, lossless backpressure (ADR-0092).
+Trash apply is serialized with writers and keeps a failed entry rather than
+deleting the only payload copy (ADR-0093).
+
 Only the bounded redirect set is followed, every hop reconnects through the
 binder, HTTPS downgrade is rejected, and webseed Range survives redirects.
 Tracker announce/scrape require a final 2xx; webseed requires an exact 206 and
@@ -484,6 +497,15 @@ Event clients close before HTTP drain; current worker transactions finish before
 torrent shutdown and checkpointing. Logging uses bounded background delivery.
 Persistence doctor counters report cumulative lock wait, snapshot/scan, SQLite
 write, total/maximum operation latency, errors, and serialized record bytes.
+
+Startup ownership validation is indexed by normalized payload/resume path and
+runs on the blocking pool, so 3,000+ torrent libraries do not scan every
+snapshot pair on a Tokio worker. The same indexed check runs for storage/profile
+configuration transitions; an RSS-only replacement skips it because RSS cannot
+change storage ownership. Restoration reports loading, record validation,
+ownership validation, payload verification, and starting phases through
+`/restore-progress`, and the unauthenticated index serves a small progress page
+instead of raw 503 JSON (ADR-0094).
 
 Startup readiness, verified peer completion notifications, incremental retention, and Compose recovery follow [ADR-0080](adr/0080-library-and-container-recovery.md).
 

@@ -34,7 +34,7 @@ hostname resolution path. In strict fail-closed mode it blocks hostname
 resolution unless DNS is constrained by the probe or supplied by the current
 network namespace.
 
-The `validate_dns` setting controls proactive network-health reporting. Even
+The `validate_dns` setting controls proactive network-health reporting. Query transport was later replaced by binder-contained DNS in ADR-0091. Even
 when it is false, hostname resolution remains fail-closed if DNS cannot be
 proven constrained.
 

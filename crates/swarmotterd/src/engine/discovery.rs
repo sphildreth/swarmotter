@@ -112,9 +112,14 @@ impl TorrentEngine {
         };
         let started = Instant::now();
         self.state.lock().await.dht_last_lookup = Some(started);
+        let deadline = started + DHT_DISCOVERY_TIMEOUT;
         let result = tokio::time::timeout(
-            DHT_DISCOVERY_TIMEOUT,
-            dht.get_peers_with_stats(self.discovery_wire_hash(), DHT_DISCOVERY_ROUNDS),
+            DHT_DISCOVERY_SAFETY_TIMEOUT,
+            dht.get_peers_with_stats_with_deadline(
+                self.discovery_wire_hash(),
+                DHT_DISCOVERY_ROUNDS,
+                deadline,
+            ),
         )
         .await;
         self.state.lock().await.dht_last_lookup_completed = Some(started);
@@ -192,15 +197,70 @@ impl TorrentEngine {
             };
         }
         let mut aggregate = TrackerAnnounceOutcome::default();
-        'tiers: for tier in tiers {
-            for url in tier {
-                let outcome = self
-                    .announce_trackers(info_hash, vec![url], uploaded, downloaded, left, event)
-                    .await;
-                let succeeded = outcome.ok;
-                merge_tracker_outcome(&mut aggregate, outcome);
-                if succeeded {
-                    break 'tiers;
+        if self.meta.is_private() {
+            // Private torrents follow BEP 12 strictly: stop after the first
+            // tier that returns a successful announce.
+            'tiers: for tier in tiers {
+                for url in tier {
+                    let outcome = self
+                        .announce_trackers(info_hash, vec![url], uploaded, downloaded, left, event)
+                        .await;
+                    let succeeded = outcome.ok;
+                    merge_tracker_outcome(&mut aggregate, outcome);
+                    if succeeded {
+                        break 'tiers;
+                    }
+                }
+            }
+        } else {
+            // Public torrents frequently have multiple independent trackers in
+            // separate tiers (e.g. a magnet `tr=` list). Announce across all
+            // tiers with bounded concurrency so one 0-seeder tracker never
+            // hides populated trackers in later tiers.
+            const TRACKER_TIER_CONCURRENCY: usize = 8;
+            let semaphore = Arc::new(tokio::sync::Semaphore::new(TRACKER_TIER_CONCURRENCY));
+            let mut tasks = tokio::task::JoinSet::new();
+            for tier in tiers {
+                let permit_sem = semaphore.clone();
+                let binder = self.binder.clone();
+                let peer_id = self.peer_id;
+                let listen_port = self.listen_port;
+                tasks.spawn(async move {
+                    let Ok(_permit) = permit_sem.acquire_owned().await else {
+                        return TrackerAnnounceOutcome::default();
+                    };
+                    let mut tier_aggregate = TrackerAnnounceOutcome::default();
+                    for url in tier {
+                        let outcome = announce_tracker_urls(
+                            binder.clone(),
+                            peer_id,
+                            listen_port,
+                            info_hash,
+                            vec![url],
+                            uploaded,
+                            downloaded,
+                            left,
+                            event,
+                        )
+                        .await;
+                        let succeeded = outcome.ok;
+                        merge_tracker_outcome(&mut tier_aggregate, outcome);
+                        if succeeded {
+                            break;
+                        }
+                    }
+                    tier_aggregate
+                });
+            }
+            while let Some(joined) = tasks.join_next().await {
+                match joined {
+                    Ok(tier_outcome) => merge_tracker_outcome(&mut aggregate, tier_outcome),
+                    Err(e) => {
+                        aggregate.failures = aggregate.failures.saturating_add(1);
+                        if !aggregate.ok {
+                            aggregate.message = Some(format!("tracker tier task failed: {e}"));
+                        }
+                    }
                 }
             }
         }
@@ -218,76 +278,18 @@ impl TorrentEngine {
         left: u64,
         event: AnnounceEvent,
     ) -> TrackerAnnounceOutcome {
-        if trackers.is_empty() {
-            return TrackerAnnounceOutcome {
-                message: Some("no trackers configured".into()),
-                ..Default::default()
-            };
-        }
-
-        let announce_at = now_secs();
-        let mut outcome = TrackerAnnounceOutcome::default();
-        let mut tasks = tokio::task::JoinSet::new();
-        for url in trackers {
-            outcome.tracker_results.insert(
-                url.clone(),
-                TrackerAnnounceSnapshot {
-                    status: TrackerStatus::Updating,
-                    explicit_failure: false,
-                    seeders: 0,
-                    leechers: 0,
-                    downloads: 0,
-                    last_error: None,
-                    last_message: Some("announce in progress".into()),
-                    last_announce: Some(announce_at),
-                    last_success: None,
-                    retries: 0,
-                    latency_ms: None,
-                    peers_returned: None,
-                    recent_errors: Vec::new(),
-                },
-            );
-            let binder = self.binder.clone();
-            let req = AnnounceRequest {
-                tracker_url: url.clone(),
-                info_hash,
-                peer_id: self.peer_id,
-                port: self.listen_port,
-                uploaded,
-                downloaded,
-                left,
-                event,
-                numwant: Some(200),
-                compact: true,
-            };
-            tasks.spawn(async move {
-                let attempt_started = Instant::now();
-                let result = timeout(TRACKER_ANNOUNCE_TIMEOUT, async {
-                    if url.starts_with("udp://") {
-                        udp_tracker::udp_announce(binder.as_ref(), &req).await
-                    } else {
-                        tracker::http_announce(binder.as_ref(), &req).await
-                    }
-                })
-                .await
-                .map_err(|_| CoreError::Internal("tracker announce timed out".into()))
-                .and_then(|r| r);
-                (
-                    url,
-                    result,
-                    attempt_started
-                        .elapsed()
-                        .as_millis()
-                        .min(u128::from(u64::MAX)) as u64,
-                )
-            });
-        }
-
-        while let Some(joined) = tasks.join_next().await {
-            record_tracker_joined_result(&mut outcome, joined, announce_at);
-        }
-        dedupe_peers(&mut outcome.peers);
-        outcome
+        announce_tracker_urls(
+            self.binder.clone(),
+            self.peer_id,
+            self.listen_port,
+            info_hash,
+            trackers,
+            uploaded,
+            downloaded,
+            left,
+            event,
+        )
+        .await
     }
 
     pub(super) async fn record_tracker_announce_outcome(&self, outcome: &TrackerAnnounceOutcome) {
@@ -330,12 +332,7 @@ impl TorrentEngine {
             s.tracker_announces.insert(url.clone(), snapshot);
         }
         for (url, peers) in &outcome.tracker_peers {
-            for peer in peers {
-                s.peer_sources
-                    .entry(peer.socket_addr())
-                    .or_default()
-                    .insert(PeerSource::Tracker(url.clone()));
-            }
+            s.record_peer_sources(peers.iter().copied(), PeerSource::Tracker(url.clone()));
         }
         if outcome.ok {
             s.tracker_swarm_populated = outcome.tracker_results.values().any(|snapshot| {
@@ -376,9 +373,10 @@ impl TorrentEngine {
         let Some(dht) = &self.dht else {
             return Vec::new();
         };
+        let deadline = Instant::now() + DHT_DISCOVERY_TIMEOUT;
         let dht_result = tokio::time::timeout(
-            DHT_DISCOVERY_TIMEOUT,
-            dht.get_peers_with_stats(info_hash, DHT_DISCOVERY_ROUNDS),
+            DHT_DISCOVERY_SAFETY_TIMEOUT,
+            dht.get_peers_with_stats_with_deadline(info_hash, DHT_DISCOVERY_ROUNDS, deadline),
         )
         .await;
         match dht_result {
@@ -695,6 +693,11 @@ pub(super) fn merge_tracker_outcome(
     aggregate: &mut TrackerAnnounceOutcome,
     mut outcome: TrackerAnnounceOutcome,
 ) {
+    if (outcome.ok && (!outcome.peers.is_empty() || aggregate.peers.is_empty() || !aggregate.ok))
+        || aggregate.message.is_none()
+    {
+        aggregate.message = outcome.message;
+    }
     aggregate.ok |= outcome.ok;
     aggregate.failures = aggregate.failures.saturating_add(outcome.failures);
     aggregate.peers.append(&mut outcome.peers);
@@ -707,9 +710,90 @@ pub(super) fn merge_tracker_outcome(
                 .map_or(interval, |current| current.min(interval)),
         );
     }
-    if outcome.ok || aggregate.message.is_none() {
-        aggregate.message = outcome.message;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn announce_tracker_urls(
+    binder: Arc<dyn NetworkBinder>,
+    peer_id: [u8; 20],
+    listen_port: u16,
+    info_hash: PeerInfoHash,
+    trackers: Vec<String>,
+    uploaded: u64,
+    downloaded: u64,
+    left: u64,
+    event: AnnounceEvent,
+) -> TrackerAnnounceOutcome {
+    if trackers.is_empty() {
+        return TrackerAnnounceOutcome {
+            message: Some("no trackers configured".into()),
+            ..Default::default()
+        };
     }
+
+    let announce_at = now_secs();
+    let mut outcome = TrackerAnnounceOutcome::default();
+    let mut tasks = tokio::task::JoinSet::new();
+    for url in trackers {
+        outcome.tracker_results.insert(
+            url.clone(),
+            TrackerAnnounceSnapshot {
+                status: TrackerStatus::Updating,
+                explicit_failure: false,
+                seeders: 0,
+                leechers: 0,
+                downloads: 0,
+                last_error: None,
+                last_message: Some("announce in progress".into()),
+                last_announce: Some(announce_at),
+                last_success: None,
+                retries: 0,
+                latency_ms: None,
+                peers_returned: None,
+                recent_errors: Vec::new(),
+            },
+        );
+        let binder = binder.clone();
+        let req = AnnounceRequest {
+            tracker_url: url.clone(),
+            info_hash,
+            peer_id,
+            port: listen_port,
+            uploaded,
+            downloaded,
+            left,
+            event,
+            numwant: Some(200),
+            compact: true,
+        };
+        tasks.spawn(async move {
+            let attempt_started = Instant::now();
+            let result = timeout(TRACKER_ANNOUNCE_TIMEOUT, async {
+                if url.starts_with("udp://") {
+                    udp_tracker::udp_announce(binder.as_ref(), &req).await
+                } else {
+                    tracker::http_announce(binder.as_ref(), &req).await
+                }
+            })
+            .await
+            .map_err(|_| CoreError::Internal("tracker announce timed out".into()))
+            .and_then(|r| r);
+            (
+                url,
+                result,
+                attempt_started
+                    .elapsed()
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64,
+            )
+        });
+    }
+
+    while let Some(joined) = tasks.join_next().await {
+        record_tracker_joined_result(&mut outcome, joined, announce_at);
+    }
+    dedupe_peers(&mut outcome.peers);
+    outcome
 }
 
 /// Run supported HTTP(S) scrapes concurrently through the same contained
@@ -815,12 +899,20 @@ pub(super) struct PeerCandidateCounts {
 }
 
 pub(super) fn peer_allowed_by_config(peer: &PeerAddr, allow_ipv6: bool) -> bool {
-    peer.port != 0 && (allow_ipv6 || !peer.ip.is_ipv6())
+    if peer.port == 0 || peer.ip.is_unspecified() || peer.ip.is_multicast() {
+        return false;
+    }
+    if let std::net::IpAddr::V4(v4) = peer.ip {
+        if v4.is_broadcast() {
+            return false;
+        }
+    }
+    allow_ipv6 || !peer.ip.is_ipv6()
 }
 
 pub(super) fn classify_peer_candidates(
     discovered: &[PeerAddr],
-    bad_peers: &HashMap<SocketAddr, Instant>,
+    bad_peers: &HashMap<SocketAddr, PeerFailureState>,
     peer_backoff: &HashMap<SocketAddr, Instant>,
     allow_ipv6: bool,
     peer_filter: &swarmotter_core::peer_filter::PeerFilter,
@@ -836,7 +928,7 @@ pub(super) fn classify_peer_candidates(
             counts.filtered += 1;
             continue;
         }
-        if peer_is_backed_off(bad_peers, peer.socket_addr()) {
+        if peer_is_failed_backed_off(bad_peers, peer.socket_addr()) {
             counts.failed += 1;
             continue;
         }

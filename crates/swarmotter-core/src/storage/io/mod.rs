@@ -14,7 +14,7 @@
 //! `<download_dir>/<name>/<file-relative-path>`. For a single-file torrent the
 //! relative path is empty, so the file is `<download_dir>/<name>`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -413,6 +413,54 @@ impl StoragePathOwnership {
     }
 }
 
+/// Validate cross-torrent ownership for a whole library without the quadratic
+/// pairwise scan.
+///
+/// Every payload/resume path is sorted and passed through an ancestor index.
+/// When a path is visited, each of its component ancestors is looked up in the
+/// index. If an ancestor belongs to a different torrent, the two claims
+/// overlap. Same-owner entries are deliberately ignored, so a same-owner claim
+/// sitting lexicographically between two conflicting different-owner claims
+/// cannot hide the conflict. This is exactly equivalent to the pairwise
+/// [`StoragePathOwnership::conflicts_with`] check but costs
+/// `O(paths log paths + paths × path depth)` instead of `O(ownerships² ×
+/// paths²)`.
+///
+/// Paths are expected to be normalized by [`StorageIo::path_ownership`].
+pub fn ensure_compatible_ownerships<'a>(
+    ownerships: impl IntoIterator<Item = &'a StoragePathOwnership>,
+) -> Result<()> {
+    let mut entries = Vec::new();
+    for ownership in ownerships {
+        for path in ownership
+            .payload_paths
+            .iter()
+            .chain(std::iter::once(&ownership.resume_path))
+        {
+            entries.push((path.as_path(), ownership));
+        }
+    }
+    entries.sort_by(|left, right| left.0.cmp(right.0));
+
+    let mut claimed: HashMap<PathBuf, &StoragePathOwnership> = HashMap::new();
+    for (path, ownership) in entries {
+        for ancestor in path.ancestors() {
+            if let Some(existing) = claimed.get(ancestor) {
+                if existing.key != ownership.key {
+                    return Err(CoreError::Storage(format!(
+                        "storage path ownership conflict between {} and {} under {}",
+                        ownership.key,
+                        existing.key,
+                        ownership.base_dir.display()
+                    )));
+                }
+            }
+        }
+        claimed.entry(path.to_path_buf()).or_insert(ownership);
+    }
+    Ok(())
+}
+
 impl StorageIo {
     pub fn new(meta: impl Into<Arc<TorrentMeta>>, download_dir: impl Into<PathBuf>) -> Self {
         let meta = meta.into();
@@ -531,21 +579,25 @@ impl StorageIo {
         validate_path_component(&self.meta.name)?;
         let mut payload_paths: Vec<PathBuf> = Vec::with_capacity(self.meta.files.len());
         for index in 0..self.meta.files.len() {
-            let path = normalize_lexical_path(&self.file_path(index)?);
-            if let Some(existing) = payload_paths
-                .iter()
-                .find(|existing| paths_overlap(existing, &path))
-            {
-                return Err(CoreError::Storage(format!(
-                    "overlapping payload paths owned by torrent {}: {} and {}",
-                    self.torrent_key,
-                    existing.display(),
-                    path.display()
-                )));
-            }
-            payload_paths.push(path);
+            payload_paths.push(normalize_lexical_path(&self.file_path(index)?));
         }
         payload_paths.sort();
+        // Detect duplicate/ancestor/descendant payload paths in O(n × depth)
+        // rather than comparing every file with every previous file.
+        let mut seen: HashSet<PathBuf> = HashSet::with_capacity(payload_paths.len());
+        for path in &payload_paths {
+            for ancestor in path.ancestors() {
+                if let Some(existing) = seen.get(ancestor) {
+                    return Err(CoreError::Storage(format!(
+                        "overlapping payload paths owned by torrent {}: {} and {}",
+                        self.torrent_key,
+                        existing.display(),
+                        path.display()
+                    )));
+                }
+            }
+            seen.insert(path.clone());
+        }
         let resume_path = normalize_lexical_path(&self.resume_path());
         if let Some(payload_path) = payload_paths
             .iter()
@@ -758,31 +810,70 @@ impl StorageIo {
             .map_err(|error| CoreError::Storage(format!("configure CoW strategy task: {error}")))?
     }
 
-    /// Atomically create a writable payload file when absent. Explicit NOCOW
-    /// handling is checked before any size change or payload write; when a
-    /// file already exists, its flags are inspected but never modified.
+    /// Open a writable payload file while refusing symlinked path components.
+    /// The final open uses `O_NOFOLLOW`; parent components are checked before
+    /// creation/opening so a pre-existing symlink cannot redirect payload I/O
+    /// outside the configured storage root.
     async fn open_writable_payload_file(&self, path: &Path) -> Result<fs::File> {
+        self.ensure_no_symlink_components(path).await?;
         self.ensure_cow_strategy_supported_for_path(path).await?;
-        let mut create_options = fs::OpenOptions::new();
-        create_options.read(true).write(true).create_new(true);
-        match create_options.open(path).await {
-            Ok(file) => {
-                self.apply_cow_strategy_to_new_file(path, true).await?;
-                Ok(file)
+        let path_for_open = path.to_path_buf();
+        let file = tokio::task::spawn_blocking(move || {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut options = std::fs::OpenOptions::new();
+            options
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW);
+            match options.create_new(true).open(&path_for_open) {
+                Ok(file) => Ok((file, true)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let mut existing = std::fs::OpenOptions::new();
+                    existing
+                        .read(true)
+                        .write(true)
+                        .truncate(false)
+                        .custom_flags(libc::O_NOFOLLOW);
+                    existing.open(&path_for_open).map(|file| (file, false))
+                }
+                Err(error) => Err(error),
             }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let file = fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .truncate(false)
-                    .open(path)
-                    .await
-                    .map_err(CoreError::from)?;
-                self.ensure_existing_file_matches_cow_strategy(path).await?;
-                Ok(file)
-            }
-            Err(error) => Err(CoreError::from(error)),
+        })
+        .await
+        .map_err(|error| CoreError::Storage(format!("open payload file task: {error}")))?;
+        let (file, created) = file.map_err(CoreError::from)?;
+        let file = fs::File::from_std(file);
+        if created {
+            self.apply_cow_strategy_to_new_file(path, true).await?;
+        } else {
+            self.ensure_existing_file_matches_cow_strategy(path).await?;
         }
+        Ok(file)
+    }
+
+    async fn ensure_no_symlink_components(&self, path: &Path) -> Result<()> {
+        let relative = path.strip_prefix(&self.download_dir).map_err(|_| {
+            CoreError::Storage(format!(
+                "payload path is outside its storage root: {}",
+                path.display()
+            ))
+        })?;
+        let mut current = self.download_dir.clone();
+        for component in relative.components() {
+            current.push(component.as_os_str());
+            match fs::symlink_metadata(&current).await {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(CoreError::Storage(format!(
+                        "payload path contains a symlink component: {}",
+                        current.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(CoreError::from(error)),
+            }
+        }
+        Ok(())
     }
 
     async fn ensure_cow_strategy_supported_for_path(&self, path: &Path) -> Result<()> {
@@ -1846,6 +1937,8 @@ impl StorageIo {
                     target.display()
                 )));
             }
+            self.ensure_no_symlink_components(&source).await?;
+            destination.ensure_no_symlink_components(&target).await?;
             let kind = match fs::symlink_metadata(&source).await {
                 Ok(metadata) if metadata.is_file() && metadata.len() <= expected.length => {
                     MoveEntryKind::Existing
@@ -1889,6 +1982,7 @@ impl StorageIo {
         let mut failures = Vec::new();
         for i in 0..self.meta.files.len() {
             let p = self.file_path(i)?;
+            self.ensure_no_symlink_components(&p).await?;
             match fs::remove_file(&p).await {
                 Ok(()) => cleanup_empty_parents(p.parent(), &self.download_dir).await,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

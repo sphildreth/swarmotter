@@ -143,6 +143,11 @@ def verify_rss_history(archive_path, rss_file, required=False):
         with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
             if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                 raise ValueError("SQLite integrity check failed for RSS history")
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if not 1 <= int(version) <= 2:
+                raise ValueError(
+                    f"unsupported RSS history schema version {version}; expected 1..2"
+                )
             tables = {row[0] for row in db.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
             )}
@@ -187,6 +192,25 @@ def verify(archive_path, state_file, allow_empty=False, rss_file=None, require_r
             with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
                 if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                     raise ValueError(f"SQLite integrity check failed for {path.name}")
+                version = int(db.execute("PRAGMA user_version").fetchone()[0])
+                if not 1 <= version <= 3:
+                    raise ValueError(
+                        f"unsupported library schema version {version}; expected 1..3"
+                    )
+                tables = {row[0] for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )}
+                required = {"torrent_records", "queue_state"}
+                if version == 3:
+                    required |= {"schema_migrations", "queue_entries",
+                                 "torrent_metainfo", "torrent_health_snapshots",
+                                 "torrent_metrics_current", "library_history",
+                                 "audit_events", "torrent_metric_samples", "rss_outbox"}
+                missing = required - tables
+                if missing:
+                    raise ValueError(
+                        f"archived library is missing tables: {sorted(missing)}"
+                    )
                 # The authoritative queue row may still be in the WAL. An
                 # empty SQLite database also passes integrity_check.
                 queue = db.execute("SELECT queue_json FROM queue_state WHERE singleton=1").fetchone()

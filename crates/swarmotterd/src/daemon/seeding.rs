@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use swarmotter_core::models::tracker::redact_tracker_url;
 
 impl DaemonRuntime {
     pub(super) async fn start_seeder(
@@ -396,6 +397,7 @@ impl DaemonRuntime {
             let _ = handle.await;
         }
         self.engine_retry_after.write().await.clear();
+        self.engine_retry_attempts.write().await.clear();
         changed
     }
 
@@ -800,7 +802,7 @@ impl DaemonRuntime {
                         interval_seconds = interval;
                         tracing::info!(
                             info_hash = %hash,
-                            tracker = %url,
+                            tracker = %redact_tracker_url(url),
                             event = event.as_str(),
                             "seeder announce ok"
                         );
@@ -829,7 +831,7 @@ impl DaemonRuntime {
                             .unwrap_or_else(|| "tracker failure".into());
                         tracing::debug!(
                             info_hash = %hash,
-                            tracker = %url,
+                            tracker = %redact_tracker_url(url),
                             event = event.as_str(),
                             error = %error,
                             "seeder announce failed"
@@ -857,7 +859,7 @@ impl DaemonRuntime {
                         let error = e.to_string();
                         tracing::debug!(
                             info_hash = %hash,
-                            tracker = %url,
+                            tracker = %redact_tracker_url(url),
                             event = event.as_str(),
                             error = %error,
                             "seeder announce failed"
@@ -884,7 +886,7 @@ impl DaemonRuntime {
                     Err(_) => {
                         tracing::debug!(
                             info_hash = %hash,
-                            tracker = %url,
+                            tracker = %redact_tracker_url(url),
                             event = event.as_str(),
                             "seeder announce timed out"
                         );

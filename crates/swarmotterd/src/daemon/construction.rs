@@ -167,6 +167,10 @@ impl DaemonRuntime {
             #[cfg(test)]
             add_mutation_fail_persistence: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
+            fail_next_state_persist: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            trash_rollback_conflict: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
             watch_after_read_pause: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             storage_admission_pause: Arc::new(Mutex::new(None)),
@@ -180,8 +184,10 @@ impl DaemonRuntime {
             torrent_limiters: Arc::new(RwLock::new(HashMap::new())),
             rate_samples: Arc::new(RwLock::new(HashMap::new())),
             engine_retry_after: Arc::new(RwLock::new(HashMap::new())),
+            engine_retry_attempts: Arc::new(RwLock::new(HashMap::new())),
             autopilot_decisions: Arc::new(RwLock::new(HashMap::new())),
             autopilot_last_action: Arc::new(RwLock::new(HashMap::new())),
+            autopilot_release_attempts: Arc::new(RwLock::new(HashMap::new())),
             dht_runner: Arc::new(Mutex::new(None)),
             queue_reconcile: Arc::new(Mutex::new(QueueReconcileState::default())),
             event_broker,

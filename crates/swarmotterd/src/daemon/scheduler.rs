@@ -558,27 +558,25 @@ impl DaemonRuntime {
         &self,
         hash: TorrentKey,
         message: &'static str,
-        delay: Duration,
-    ) -> bool {
+        base_delay: Duration,
+    ) -> Option<Duration> {
         let queued = {
             let mut reg = self.registry.lock().await;
-            let Some(t) = reg.get_mut(&hash) else {
-                return false;
-            };
+            let t = reg.get_mut(&hash)?;
             if !matches!(
                 t.state,
                 TorrentState::Downloading
                     | TorrentState::DownloadingMetadata
                     | TorrentState::Queued
             ) {
-                return false;
+                return None;
             }
             t.state = TorrentState::Queued;
             t.error = Some(message.into());
             true
         };
         if !queued {
-            return false;
+            return None;
         }
         {
             let mut queue = self.queue.lock().await;
@@ -586,6 +584,16 @@ impl DaemonRuntime {
             queue.clear_bypass(&hash);
             queue.move_to_bottom(&hash);
         }
+        let attempt = {
+            let mut attempts = self.engine_retry_attempts.write().await;
+            let entry = attempts.entry(hash).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+        let shift = attempt.saturating_sub(1).min(4);
+        let delay = base_delay
+            .saturating_mul(1u32 << shift)
+            .min(MAX_ENGINE_RETRY_DELAY);
         self.engine_retry_after
             .write()
             .await
@@ -593,10 +601,11 @@ impl DaemonRuntime {
         tracing::warn!(
             info_hash = %hash,
             reason = message,
+            retry_attempt = attempt,
             retry_delay_seconds = delay.as_secs(),
             "torrent queued for retry"
         );
-        true
+        Some(delay)
     }
 
     pub(super) async fn handle_engine_task_error(
@@ -607,19 +616,24 @@ impl DaemonRuntime {
     ) -> bool {
         let retry_metadata = needs_metadata && is_retryable_magnet_metadata_discovery_error(&error);
         if retry_metadata {
+            let error_text = error.to_string();
+            let message = if error_text.contains("no peers discovered") {
+                MAGNET_METADATA_NO_PEERS_RETRY_MESSAGE
+            } else {
+                MAGNET_METADATA_CANDIDATES_FAILED_RETRY_MESSAGE
+            };
             tracing::debug!(
                 info_hash = %hash,
-                error = %error,
-                "magnet metadata discovery found no peers; retry scheduled"
+                error = %error_text,
+                "magnet metadata discovery retry scheduled"
             );
-            let _ = self
-                .queue_torrent_for_retry(
-                    hash,
-                    MAGNET_METADATA_NO_PEERS_RETRY_MESSAGE,
-                    MAGNET_METADATA_NO_PEERS_RETRY_DELAY,
-                )
-                .await;
-            self.schedule_delayed_reconcile_queue("magnet_metadata_no_peers", Duration::ZERO);
+            if let Some(delay) = self
+                .queue_torrent_for_retry(hash, message, MAGNET_METADATA_NO_PEERS_RETRY_DELAY)
+                .await
+            {
+                self.schedule_delayed_reconcile_queue("magnet_metadata_no_peers", Duration::ZERO);
+                self.schedule_delayed_reconcile_queue("magnet_metadata_no_peers", delay);
+            }
             return true;
         }
 
@@ -674,9 +688,10 @@ impl DaemonRuntime {
         let bootstrap =
             crate::dht::resolve_bootstrap_with_binder(binder.as_ref(), &bootstrap_nodes).await;
         let self_id = crate::dht::DhtRunner::derive_from_peer_id(&peer_id);
-        let runner = Arc::new(crate::dht::DhtRunner::new(
-            self_id, binder, bootstrap, dht_port,
-        ));
+        let runner = Arc::new(
+            crate::dht::DhtRunner::new(self_id, binder, bootstrap, dht_port)
+                .with_bootstrap_specs(bootstrap_nodes),
+        );
         *self.dht_runner.lock().await = Some(runner.clone());
         Some(runner)
     }
@@ -1245,6 +1260,9 @@ impl DaemonRuntime {
                                 // downloading.
                                 t.state = TorrentState::Downloading;
                             }
+                            if terminal_tracker_error.is_none() && !metadata_preview_committed {
+                                t.error = None;
+                            }
                             if t.state != previous_state {
                                 changed_state = Some(t.state);
                             }
@@ -1289,22 +1307,20 @@ impl DaemonRuntime {
                         && !stopped_by_command
                         && terminal_tracker_error.is_none()
                     {
-                        let queued = runtime_for_task
+                        if let Some(delay) = runtime_for_task
                             .queue_torrent_for_retry(
                                 hash_for_task,
                                 "engine stopped before completion; queued for retry",
                                 ENGINE_INCOMPLETE_RETRY_DELAY,
                             )
-                            .await;
-                        if queued {
+                            .await
+                        {
                             runtime_for_task.schedule_delayed_reconcile_queue(
                                 "engine_incomplete_retry",
                                 Duration::ZERO,
                             );
-                            runtime_for_task.schedule_delayed_reconcile_queue(
-                                "engine_incomplete_retry",
-                                ENGINE_INCOMPLETE_RETRY_DELAY,
-                            );
+                            runtime_for_task
+                                .schedule_delayed_reconcile_queue("engine_incomplete_retry", delay);
                         }
                     }
                 }
@@ -1315,15 +1331,9 @@ impl DaemonRuntime {
                             "engine storage work cancelled by lifecycle operation"
                         );
                     } else {
-                        let retry_metadata = runtime_for_task
+                        let _ = runtime_for_task
                             .handle_engine_task_error(hash_for_task, needs_metadata, e)
                             .await;
-                        if retry_metadata {
-                            runtime_for_task.schedule_delayed_reconcile_queue(
-                                "magnet_metadata_no_peers",
-                                MAGNET_METADATA_NO_PEERS_RETRY_DELAY,
-                            );
-                        }
                     }
                 }
             }
@@ -1363,7 +1373,13 @@ impl DaemonRuntime {
         {
             let mut reg = self.registry.lock().await;
             if let Some(t) = reg.get_mut(&hash) {
-                if t.state == TorrentState::Queued || t.state == TorrentState::NetworkBlocked {
+                if matches!(
+                    t.state,
+                    TorrentState::Queued
+                        | TorrentState::NetworkBlocked
+                        | TorrentState::Downloading
+                        | TorrentState::DownloadingMetadata
+                ) {
                     t.containment_recovery_intent = None;
                     t.state = if needs_metadata {
                         TorrentState::DownloadingMetadata
@@ -1396,6 +1412,7 @@ impl DaemonRuntime {
 
     pub(super) async fn stop_engine(&self, hash: &TorrentKey) {
         self.engine_retry_after.write().await.remove(hash);
+        self.engine_retry_attempts.write().await.remove(hash);
         self.cancel_engine_storage_work(hash).await;
         let explicit_recheck = self.cancel_explicit_recheck(hash).await;
         // Never hold the process-wide map while sending to one engine.
@@ -1438,6 +1455,7 @@ impl DaemonRuntime {
 
     pub(super) async fn force_stop_engine(&self, hash: &TorrentKey) {
         self.engine_retry_after.write().await.remove(hash);
+        self.engine_retry_attempts.write().await.remove(hash);
         self.cancel_engine_storage_work(hash).await;
         let explicit_recheck = self.cancel_explicit_recheck(hash).await;
         self.teardown_downloader_serve(hash).await;
@@ -1513,6 +1531,7 @@ impl DaemonRuntime {
         self.seeder_handles.lock().await.clear();
         self.rate_samples.write().await.clear();
         self.engine_retry_after.write().await.clear();
+        self.engine_retry_attempts.write().await.clear();
         self.autopilot_decisions.write().await.clear();
         self.autopilot_last_action.write().await.clear();
         self.storage_admissions.clear().await;

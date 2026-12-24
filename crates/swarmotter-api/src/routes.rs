@@ -6,12 +6,13 @@ use axum::{
     body::Body,
     extract::{DefaultBodyLimit, State},
     http::{header, HeaderMap, Request, StatusCode},
-    middleware::{from_fn_with_state, Next},
+    middleware::{from_fn, from_fn_with_state, Next},
     response::{IntoResponse, Response},
     routing::{get, post, put},
     Extension, Router,
 };
 use serde::Deserialize;
+use swarmotter_core::config::{normalize_trusted_host, Config};
 use swarmotter_core::hash::TorrentKey;
 
 use crate::state::SharedState;
@@ -412,7 +413,45 @@ fn api_v1_router(state: SharedState, max_request_body_bytes: usize) -> Router<Sh
             max_request_body_bytes,
         )))
         .layer(from_fn_with_state(state.clone(), require_api_auth))
+        .layer(from_fn(native_rejection_envelope))
         .with_state(state)
+}
+
+/// Axum's built-in JSON/query extractors answer with plain text and one of
+/// 400/413/415/422. The native API contract promises the standard envelope for
+/// every response, so translate only those rejection responses without
+/// touching handler-produced envelopes or compatibility text surfaces.
+async fn native_rejection_envelope(req: Request<Body>, next: Next) -> Response {
+    let response = next.run(req).await;
+    let status = response.status();
+    if !matches!(
+        status,
+        StatusCode::BAD_REQUEST
+            | StatusCode::PAYLOAD_TOO_LARGE
+            | StatusCode::UNSUPPORTED_MEDIA_TYPE
+            | StatusCode::UNPROCESSABLE_ENTITY
+    ) {
+        return response;
+    }
+    let is_text = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/plain"));
+    if !is_text {
+        return response;
+    }
+    let (_, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, 64 * 1024)
+        .await
+        .unwrap_or_default();
+    let message = String::from_utf8_lossy(&bytes);
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        envelope::error_to_json("invalid_request", message.trim()),
+    )
+        .into_response()
 }
 
 /// Shared browser-origin guard applied to every control route (`/api/v1`,
@@ -428,7 +467,16 @@ pub async fn browser_origin_guard(
     next: Next,
 ) -> Response {
     match classify_browser_request(&req) {
-        Ok(BrowserRequestKind::SameOriginOrAutomation) => next.run(req).await,
+        Ok(BrowserRequestKind::SameOriginOrAutomation) => {
+            let cfg = state.daemon.get_config().await;
+            if !cfg.api.require_auth {
+                if let Err((code, message)) = classify_unauthenticated_host(&cfg, &req) {
+                    return browser_security_error(&req, code, message);
+                }
+            }
+            drop(cfg);
+            next.run(req).await
+        }
         Ok(BrowserRequestKind::ChromeExtension) => {
             let cfg = state.daemon.get_config().await;
             let authenticated = cfg.api.require_auth
@@ -448,6 +496,60 @@ pub async fn browser_origin_guard(
             }
         }
         Err((code, message)) => browser_security_error(&req, code, message),
+    }
+}
+
+/// For an unauthenticated control plane, reject an attacker-controlled
+/// hostname that resolves to this listener. Same-origin Origin/Host equality
+/// alone does not stop DNS rebinding; loopback names, IP literals, and
+/// explicitly configured trusted hosts are accepted.
+fn classify_unauthenticated_host(
+    config: &Config,
+    req: &Request<Body>,
+) -> std::result::Result<(), (&'static str, &'static str)> {
+    // Automation clients need not send browser metadata. Host validation is
+    // required only for browser-shaped requests; a browser always supplies a
+    // Host and either Origin or Fetch Metadata, so this still closes rebinding.
+    let browser_shaped =
+        req.headers().contains_key(header::ORIGIN) || req.headers().contains_key("sec-fetch-site");
+    if !browser_shaped {
+        return Ok(());
+    }
+    let host = match single_header(req.headers(), header::HOST.as_str()) {
+        Ok(Some(host)) => host,
+        Ok(None) | Err(()) => {
+            return Err((
+                "untrusted_host",
+                "Host must be one valid authority while API authentication is disabled",
+            ))
+        }
+    };
+    let authority = host
+        .parse::<axum::http::uri::Authority>()
+        .ok()
+        .filter(|authority| !authority.as_str().contains('@'))
+        .ok_or(("untrusted_host", "Host must be one valid authority"))?;
+    let Some(hostname) = normalize_trusted_host(authority.as_str()) else {
+        return Err(("untrusted_host", "Host must be one valid hostname or IP"));
+    };
+    let ip_literal = hostname.parse::<std::net::IpAddr>().is_ok();
+    let loopback = hostname == "localhost"
+        || hostname
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    let trusted = config
+        .api
+        .trusted_hosts
+        .iter()
+        .filter_map(|candidate| normalize_trusted_host(candidate))
+        .any(|candidate| candidate == hostname);
+    if ip_literal || loopback || trusted {
+        Ok(())
+    } else {
+        Err((
+            "untrusted_host",
+            "Host is not allowed by this unauthenticated configuration; use a loopback/IP Host or add it to api.trusted_hosts",
+        ))
     }
 }
 

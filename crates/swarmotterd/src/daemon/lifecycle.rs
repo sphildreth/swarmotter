@@ -3,6 +3,20 @@
 use super::policy_runtime::validate_explicit_profile_assignments;
 use super::*;
 
+async fn storage_root_has_payload(
+    cfg: &Config,
+    meta: &swarmotter_core::meta::TorrentMeta,
+    root: &str,
+    partial_file_suffix: Option<&str>,
+) -> bool {
+    let storage = storage_io_with_config(meta.clone(), PathBuf::from(root), cfg)
+        .with_partial_file_suffix(partial_file_suffix.map(str::to_owned));
+    storage
+        .payload_bytes_on_disk()
+        .await
+        .is_ok_and(|bytes| bytes > 0)
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ExplicitRecheckRestoreState {
     pub(super) was_completed: bool,
@@ -279,6 +293,7 @@ impl DaemonRuntime {
             return Err(error);
         }
         self.engine_retry_after.write().await.remove(hash);
+        self.engine_retry_attempts.write().await.remove(hash);
         Ok(true)
     }
 }
@@ -415,6 +430,7 @@ impl DaemonOps for DaemonRuntime {
             return Ok(());
         }
         self.engine_retry_after.write().await.remove(hash);
+        self.engine_retry_attempts.write().await.remove(hash);
         {
             let mut reg = self.registry.lock().await;
             match reg.get_mut(hash) {
@@ -483,6 +499,7 @@ impl DaemonOps for DaemonRuntime {
             return Ok(());
         }
         self.engine_retry_after.write().await.remove(hash);
+        self.engine_retry_attempts.write().await.remove(hash);
         {
             let mut reg = self.registry.lock().await;
             if let Some(torrent) = reg.get_mut(hash) {
@@ -532,22 +549,47 @@ impl DaemonOps for DaemonRuntime {
         };
         // A selected-file completion can be `Completed` even when the full
         // piece set is not complete. Keep the logical lifecycle state
-        // separate from the physical location decision below, which still
-        // follows whether all payload pieces had been completed/moved.
-        let payload_in_complete_dir = torrent.progress.is_complete();
+        // separate from the physical location decision below, and probe the
+        // disk so recovery also works when a failed completion move left the
+        // payload in the active directory.
+        let logical_complete = torrent.progress.is_complete();
+        let cfg = self.config.read().await.clone();
+        let complete_dir = self.resolve_download_dir(&torrent).await;
+        let incomplete_dir = self.resolve_incomplete_dir_for(&torrent).await;
+        let active_partial_suffix = Self::partial_file_suffix_for_active_storage(&torrent);
+        let complete_has_payload =
+            storage_root_has_payload(&cfg, &torrent.meta, &complete_dir, None).await;
+        let active_has_payload = storage_root_has_payload(
+            &cfg,
+            &torrent.meta,
+            &incomplete_dir,
+            active_partial_suffix.as_deref(),
+        )
+        .await;
+        let payload_in_complete_dir = if complete_has_payload {
+            true
+        } else if active_has_payload {
+            false
+        } else {
+            logical_complete
+        };
         let restore = ExplicitRecheckRestoreState {
             was_completed: matches!(
                 torrent.state,
                 TorrentState::Completed | TorrentState::Seeding
-            ) || payload_in_complete_dir,
+            ) || logical_complete,
             was_manually_paused: torrent.state == TorrentState::Paused
                 || torrent.seeding_status == SeedingStatus::StoppedManual,
         };
-        let complete_dir = self.resolve_download_dir(&torrent).await;
         let storage_dir = if payload_in_complete_dir {
             complete_dir
         } else {
-            self.resolve_incomplete_dir_for(&torrent).await
+            incomplete_dir
+        };
+        let recheck_partial_suffix = if payload_in_complete_dir || logical_complete {
+            None
+        } else {
+            active_partial_suffix
         };
         let operation = ExplicitRecheckOperation::new();
         let mut drop_guard =
@@ -579,7 +621,6 @@ impl DaemonOps for DaemonRuntime {
         self.publish_event(stats_updated_event());
 
         // Run a real storage recheck on disk through the root-scoped executor.
-        let cfg = self.config.read().await.clone();
         let metrics = self
             .storage_metrics
             .metrics_for_path(&cfg, Path::new(&storage_dir));
@@ -588,11 +629,7 @@ impl DaemonOps for DaemonRuntime {
             std::path::PathBuf::from(&storage_dir),
             &cfg,
         )
-        .with_partial_file_suffix(
-            (!payload_in_complete_dir)
-                .then(|| Self::partial_file_suffix_for_active_storage(&torrent))
-                .flatten(),
-        )
+        .with_partial_file_suffix(recheck_partial_suffix)
         .with_metrics(Some(metrics));
         let cancellation = operation.cancellation();
         match self
@@ -676,6 +713,7 @@ impl DaemonOps for DaemonRuntime {
     async fn reannounce(&self, hash: &TorrentKey) -> Result<()> {
         let canonical_hash = self.require_torrent_key(*hash).await?;
         let hash = &canonical_hash;
+        self.engine_retry_attempts.write().await.remove(hash);
         // If the engine is running, send a reannounce command; otherwise
         // restart the engine which announces on start.
         let tx = self.engine_cmds.lock().await.get(hash).cloned();
@@ -730,21 +768,43 @@ impl DaemonOps for DaemonRuntime {
             TorrentState::Completed | TorrentState::Seeding
         );
         let payload_in_complete = torrent.progress.is_complete();
-        self.stop_engine(hash).await;
+        let complete_has_payload =
+            storage_root_has_payload(&cfg, &torrent.meta, &old_complete, None).await;
+        let active_has_payload = storage_root_has_payload(
+            &cfg,
+            &torrent.meta,
+            &old_active,
+            active_partial_file_suffix.as_deref(),
+        )
+        .await;
         let source = if payload_in_complete {
-            old_complete
+            if complete_has_payload {
+                old_complete.clone()
+            } else if active_has_payload {
+                old_active.clone()
+            } else {
+                old_complete.clone()
+            }
+        } else if active_has_payload {
+            old_active.clone()
+        } else if complete_has_payload {
+            old_complete.clone()
         } else {
-            old_active
+            old_active.clone()
         };
+        let source_is_active = source == old_active;
         let destination = if payload_in_complete {
             destination_complete
         } else {
             destination_active
         };
         let source_path = PathBuf::from(source);
-        let payload_partial_file_suffix = (!payload_in_complete)
-            .then_some(active_partial_file_suffix.clone())
-            .flatten();
+        let payload_partial_file_suffix = if !payload_in_complete && source_is_active {
+            active_partial_file_suffix.clone()
+        } else {
+            None
+        };
+        self.stop_engine(hash).await;
         let storage = storage_io_with_config(torrent.meta.clone(), source_path.clone(), &cfg)
             .with_partial_file_suffix(payload_partial_file_suffix.clone());
         let moved_storage = match storage
@@ -1701,7 +1761,7 @@ impl DaemonOps for DaemonRuntime {
         let legacy_policy_migration =
             Self::prepare_legacy_policy_snapshot_migration(&previous, &next, &mut torrents);
         validate_explicit_profile_assignments(&next, &torrents)?;
-        validate_storage_config_transition(&previous, &next, &torrents)?;
+        let torrents = validate_storage_config_transition_async(&previous, &next, torrents).await?;
         // A profile or label-map edit is a live encryption-policy update only
         // for torrents whose resolved value changes. The global mode remains
         // a full data-plane reconfiguration below, so do not rebuild those
@@ -1918,7 +1978,12 @@ impl DaemonOps for DaemonRuntime {
     }
 
     async fn reset_downloads(&self) -> Result<ResetResult> {
+        // Reset must be serialized with add/move/remove and must not delete a
+        // payload that arrived after the initial snapshot. The master traffic
+        // switch is operator state, so preserve it across the reset.
+        let _storage_ownership = self.storage_ownership_lock.lock().await;
         let cfg = self.config.read().await.clone();
+        let was_paused = self.queue.lock().await.is_paused();
         let torrents: Vec<Torrent> = self
             .registry
             .lock()
@@ -1936,60 +2001,74 @@ impl DaemonOps for DaemonRuntime {
             self.queue_rss_removal(torrent).await;
         }
         self.stop_all_torrent_tasks(&registry_hashes).await;
-        self.clear_download_runtime_state().await;
 
         let mut storage_paths = Vec::new();
-        for torrent in &torrents {
-            let complete_dir = self.resolve_download_dir(torrent).await;
-            let active_dir = self.resolve_incomplete_dir_for(torrent).await;
-            let active_partial_file_suffix = Self::partial_file_suffix_for_active_storage(torrent);
-            let mut storages = vec![(
-                PathBuf::from(&active_dir),
-                storage_io_with_config(torrent.meta.clone(), PathBuf::from(&active_dir), &cfg)
-                    .with_partial_file_suffix(active_partial_file_suffix.clone()),
-            )];
-            if active_dir != complete_dir || active_partial_file_suffix.is_some() {
-                storages.push((
-                    PathBuf::from(&complete_dir),
-                    storage_io_with_config(
-                        torrent.meta.clone(),
+        let mut log_paths = Vec::new();
+        let mut storage_entries_removed = 0usize;
+        let mut log_files_cleared = 0usize;
+        let deletion: Result<()> = async {
+            for torrent in &torrents {
+                let complete_dir = self.resolve_download_dir(torrent).await;
+                let active_dir = self.resolve_incomplete_dir_for(torrent).await;
+                let active_partial_file_suffix =
+                    Self::partial_file_suffix_for_active_storage(torrent);
+                let mut storages = vec![(
+                    PathBuf::from(&active_dir),
+                    storage_io_with_config(torrent.meta.clone(), PathBuf::from(&active_dir), &cfg)
+                        .with_partial_file_suffix(active_partial_file_suffix.clone()),
+                )];
+                if active_dir != complete_dir || active_partial_file_suffix.is_some() {
+                    storages.push((
                         PathBuf::from(&complete_dir),
-                        &cfg,
-                    ),
-                ));
+                        storage_io_with_config(
+                            torrent.meta.clone(),
+                            PathBuf::from(&complete_dir),
+                            &cfg,
+                        ),
+                    ));
+                }
+                for (dir, storage) in storages {
+                    storage.remove_all().await?;
+                    push_display_path(&mut storage_paths, &dir);
+                }
             }
-            for (dir, storage) in storages {
-                storage.remove_all().await?;
+
+            let download_dir = cfg
+                .storage
+                .download_dir
+                .clone()
+                .unwrap_or_else(|| default_download_dir_string(&cfg));
+            let incomplete_dir = cfg
+                .storage
+                .incomplete_dir
+                .clone()
+                .unwrap_or_else(|| download_dir.clone());
+            for dir in unique_pathbufs([PathBuf::from(incomplete_dir), PathBuf::from(download_dir)])
+            {
+                storage_entries_removed =
+                    storage_entries_removed.saturating_add(remove_directory_contents(&dir).await?);
                 push_display_path(&mut storage_paths, &dir);
             }
-        }
 
-        let download_dir = cfg
-            .storage
-            .download_dir
-            .clone()
-            .unwrap_or_else(|| default_download_dir_string(&cfg));
-        let incomplete_dir = cfg
-            .storage
-            .incomplete_dir
-            .clone()
-            .unwrap_or_else(|| download_dir.clone());
-        let mut storage_entries_removed = 0usize;
-        for dir in unique_pathbufs([PathBuf::from(incomplete_dir), PathBuf::from(download_dir)]) {
-            storage_entries_removed =
-                storage_entries_removed.saturating_add(remove_directory_contents(&dir).await?);
-            push_display_path(&mut storage_paths, &dir);
+            if let Some(path) = &self.log_file_path {
+                truncate_log_file(path).await?;
+                log_files_cleared = 1;
+                push_display_path(&mut log_paths, path);
+            }
+            Ok(())
         }
-
-        let mut log_paths = Vec::new();
-        let mut log_files_cleared = 0usize;
-        if let Some(path) = &self.log_file_path {
-            truncate_log_file(path).await?;
-            log_files_cleared = 1;
-            push_display_path(&mut log_paths, path);
+        .await;
+        if let Err(error) = deletion {
+            // The library records remain live; discard removal evidence that
+            // was queued only for this failed reset.
+            for torrent in &torrents {
+                self.discard_pending_rss_removal(&torrent.key()).await;
+            }
+            return Err(error);
         }
 
         self.clear_download_runtime_state().await;
+        self.queue.lock().await.set_paused(was_paused);
         self.persist_state_full().await?;
 
         tracing::warn!(

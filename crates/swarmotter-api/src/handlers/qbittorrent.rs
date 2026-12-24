@@ -69,10 +69,12 @@ pub async fn login(State(state): State<SharedState>, headers: HeaderMap, body: B
         return text_response(StatusCode::OK, "Fails.");
     }
 
-    let cookie = format!(
-        "{SID_COOKIE}={}; HttpOnly; SameSite=Lax; Path=/",
-        state.qbittorrent.session_id()
-    );
+    let session_id = state
+        .qbittorrent
+        .issue_session(cfg.api.require_auth, cfg.api.auth_token.as_deref())
+        .await;
+    let cookie =
+        format!("{SID_COOKIE}={session_id}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400");
     let mut response = text_response(StatusCode::OK, "Ok.");
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         response.headers_mut().insert(header::SET_COOKIE, value);
@@ -85,10 +87,18 @@ pub async fn logout(State(state): State<SharedState>, headers: HeaderMap) -> Res
     if let Some(response) = require_enabled(&cfg) {
         return response;
     }
-    if let Some(response) = require_auth(&headers, &cfg, &state) {
+    if let Some(response) = require_auth(&headers, &cfg, &state).await {
         return response;
     }
-    text_response(StatusCode::OK, "Ok.")
+    if let Some(session_id) = sid_cookie_value(&headers) {
+        state.qbittorrent.revoke_session(session_id).await;
+    }
+    let mut response = text_response(StatusCode::OK, "Ok.");
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static("SID=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"),
+    );
+    response
 }
 
 pub async fn version(State(state): State<SharedState>, headers: HeaderMap) -> Response {
@@ -96,7 +106,7 @@ pub async fn version(State(state): State<SharedState>, headers: HeaderMap) -> Re
     if let Some(response) = require_enabled(&cfg) {
         return response;
     }
-    if let Some(response) = require_auth(&headers, &cfg, &state) {
+    if let Some(response) = require_auth(&headers, &cfg, &state).await {
         return response;
     }
     text_response(StatusCode::OK, &format!("v{}", state.build.version))
@@ -107,7 +117,7 @@ pub async fn webapi_version(State(state): State<SharedState>, headers: HeaderMap
     if let Some(response) = require_enabled(&cfg) {
         return response;
     }
-    if let Some(response) = require_auth(&headers, &cfg, &state) {
+    if let Some(response) = require_auth(&headers, &cfg, &state).await {
         return response;
     }
     text_response(StatusCode::OK, QBITTORRENT_WEBAPI_VERSION)
@@ -122,7 +132,7 @@ pub async fn torrents_info(
     if let Some(response) = require_enabled(&cfg) {
         return response;
     }
-    if let Some(response) = require_auth(&headers, &cfg, &state) {
+    if let Some(response) = require_auth(&headers, &cfg, &state).await {
         return response;
     }
 
@@ -145,7 +155,7 @@ pub async fn torrents_categories(State(state): State<SharedState>, headers: Head
     if let Some(response) = require_enabled(&cfg) {
         return response;
     }
-    if let Some(response) = require_auth(&headers, &cfg, &state) {
+    if let Some(response) = require_auth(&headers, &cfg, &state).await {
         return response;
     }
 
@@ -201,7 +211,7 @@ pub async fn torrents_add(
     if let Some(response) = require_enabled(&cfg) {
         return response;
     }
-    if let Some(response) = require_auth(&headers, &cfg, &state) {
+    if let Some(response) = require_auth(&headers, &cfg, &state).await {
         return response;
     }
 
@@ -269,7 +279,7 @@ pub async fn torrents_delete(
     if let Some(response) = require_enabled(&cfg) {
         return response;
     }
-    if let Some(response) = require_auth(&headers, &cfg, &state) {
+    if let Some(response) = require_auth(&headers, &cfg, &state).await {
         return response;
     }
 
@@ -312,7 +322,7 @@ pub async fn torrents_set_category(
     if let Some(response) = require_enabled(&cfg) {
         return response;
     }
-    if let Some(response) = require_auth(&headers, &cfg, &state) {
+    if let Some(response) = require_auth(&headers, &cfg, &state).await {
         return response;
     }
 
@@ -377,7 +387,7 @@ pub async fn torrents_set_location(
     if let Some(response) = require_enabled(&cfg) {
         return response;
     }
-    if let Some(response) = require_auth(&headers, &cfg, &state) {
+    if let Some(response) = require_auth(&headers, &cfg, &state).await {
         return response;
     }
 
@@ -411,7 +421,7 @@ pub async fn torrents_rename_file(
     if let Some(response) = require_enabled(&cfg) {
         return response;
     }
-    if let Some(response) = require_auth(&headers, &cfg, &state) {
+    if let Some(response) = require_auth(&headers, &cfg, &state).await {
         return response;
     }
 
@@ -461,7 +471,7 @@ pub async fn torrents_properties(
     if let Some(response) = require_enabled(&cfg) {
         return response;
     }
-    if let Some(response) = require_auth(&headers, &cfg, &state) {
+    if let Some(response) = require_auth(&headers, &cfg, &state).await {
         return response;
     }
     let hash = match parse_hash(&query.hash) {
@@ -483,7 +493,7 @@ pub async fn torrents_trackers(
     if let Some(response) = require_enabled(&cfg) {
         return response;
     }
-    if let Some(response) = require_auth(&headers, &cfg, &state) {
+    if let Some(response) = require_auth(&headers, &cfg, &state).await {
         return response;
     }
     let hash = match parse_hash(&query.hash) {
@@ -522,7 +532,7 @@ pub async fn torrents_files(
     if let Some(response) = require_enabled(&cfg) {
         return response;
     }
-    if let Some(response) = require_auth(&headers, &cfg, &state) {
+    if let Some(response) = require_auth(&headers, &cfg, &state).await {
         return response;
     }
     let hash = match parse_hash(&query.hash) {
@@ -572,7 +582,7 @@ async fn torrent_action(
     if let Some(response) = require_enabled(&cfg) {
         return response;
     }
-    if let Some(response) = require_auth(&headers, &cfg, &state) {
+    if let Some(response) = require_auth(&headers, &cfg, &state).await {
         return response;
     }
 
@@ -614,11 +624,11 @@ fn require_enabled(cfg: &Config) -> Option<Response> {
     ))
 }
 
-fn require_auth(headers: &HeaderMap, cfg: &Config, state: &SharedState) -> Option<Response> {
+async fn require_auth(headers: &HeaderMap, cfg: &Config, state: &SharedState) -> Option<Response> {
     if !cfg.api.require_auth {
         return None;
     }
-    if bearer_or_direct_token_valid(headers, cfg) || sid_cookie_valid(headers, state) {
+    if bearer_or_direct_token_valid(headers, cfg) || sid_cookie_valid(headers, cfg, state).await {
         return None;
     }
     Some(text_response(StatusCode::FORBIDDEN, "Forbidden"))
@@ -641,17 +651,28 @@ fn bearer_or_direct_token_valid(headers: &HeaderMap, cfg: &Config) -> bool {
         .any(|candidate| constant_time_eq(candidate.as_bytes(), expected.as_bytes()))
 }
 
-fn sid_cookie_valid(headers: &HeaderMap, state: &SharedState) -> bool {
+fn sid_cookie_value(headers: &HeaderMap) -> Option<&str> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
         .filter_map(|cookie| cookie.trim().split_once('='))
-        .any(|(name, value)| {
-            name == SID_COOKIE
-                && constant_time_eq(value.as_bytes(), state.qbittorrent.session_id().as_bytes())
-        })
+        .find_map(|(name, value)| (name == SID_COOKIE).then_some(value))
+}
+
+async fn sid_cookie_valid(headers: &HeaderMap, cfg: &Config, state: &SharedState) -> bool {
+    let Some(session_id) = sid_cookie_value(headers) else {
+        return false;
+    };
+    state
+        .qbittorrent
+        .session_valid(
+            session_id,
+            cfg.api.require_auth,
+            cfg.api.auth_token.as_deref(),
+        )
+        .await
 }
 
 fn parse_form(body: &[u8]) -> BTreeMap<String, String> {

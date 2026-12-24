@@ -227,11 +227,14 @@ impl DaemonRuntime {
         let mut sample_updates = Vec::new();
         let mut events = Vec::new();
         let mut completed_for_rss = Vec::new();
+        let mut reset_retry_attempts = Vec::new();
         let mut reg = self.registry.lock().await;
         let calc = HealthCalculator::new();
         for (hash, s, engine_is_running, retry_suppressed) in &snapshots {
             if let Some(t) = reg.get_mut(hash) {
                 let previous_state = t.state;
+                let previous_downloaded = t.downloaded;
+                let previous_pieces = t.progress.pieces_have();
                 let needed_metadata = t.needs_metadata;
                 if let Some(real) = s.resolved_meta.as_ref() {
                     apply_resolved_metadata(t, real);
@@ -333,6 +336,13 @@ impl DaemonRuntime {
                 t.uploaded = s.uploaded;
                 t.active_peer_workers = s.active_peers;
                 t.known_peers = s.peers.len();
+                if t.downloaded > previous_downloaded
+                    || t.progress.pieces_have() > previous_pieces
+                    || (needed_metadata && !t.needs_metadata)
+                    || s.finished
+                {
+                    reset_retry_attempts.push(*hash);
+                }
                 if t.policy.preview_until_started && !t.needs_metadata {
                     // A metadata-only preview remains manually paused even
                     // while the short-lived metadata engine is still visible
@@ -401,6 +411,12 @@ impl DaemonRuntime {
             }
         }
         drop(reg);
+        if !reset_retry_attempts.is_empty() {
+            let mut retry_attempts = self.engine_retry_attempts.write().await;
+            for hash in reset_retry_attempts {
+                retry_attempts.remove(&hash);
+            }
+        }
         for torrent in completed_for_rss {
             self.queue_rss_verified_completion(&torrent).await;
         }
@@ -612,10 +628,37 @@ impl DaemonRuntime {
         if !self.engine_handles.read().await.contains_key(&hash) {
             return false;
         }
-        if self
-            .desired_download_hashes_excluding(Some(hash))
+        let needs_metadata = {
+            let reg = self.registry.lock().await;
+            match reg.get(&hash) {
+                Some(torrent) => torrent.needs_metadata,
+                None => return false,
+            }
+        };
+        let desired = self.desired_download_hashes().await;
+        let diagnostics = self.scheduler_diagnostics(&desired).await;
+        let slots_saturated = if needs_metadata {
+            diagnostics.metadata_fetch_slots_saturated
+        } else {
+            diagnostics.download_slots_saturated
+        };
+        if !slots_saturated {
+            tracing::debug!(
+                torrent_key = %hash,
+                "autopilot queue-slot release skipped because active slots are not saturated"
+            );
+            return false;
+        }
+        let active: HashSet<TorrentKey> = self
+            .active_download_hashes()
             .await
-            .is_empty()
+            .iter()
+            .copied()
+            .collect();
+        let desired_without = self.desired_download_hashes_excluding(Some(hash)).await;
+        if !desired_without
+            .iter()
+            .any(|candidate| *candidate != hash && !active.contains(candidate))
         {
             tracing::debug!(
                 torrent_key = %hash,
@@ -634,7 +677,7 @@ impl DaemonRuntime {
                 TorrentState::Downloading | TorrentState::DownloadingMetadata
             ) {
                 t.state = TorrentState::Queued;
-                t.error = Some("autopilot released active queue slot after no progress".into());
+                t.error = None;
             }
         }
         {
@@ -643,10 +686,21 @@ impl DaemonRuntime {
             queue.clear_bypass(&hash);
             queue.move_to_bottom(&hash);
         }
+        let attempt = {
+            let mut attempts = self.autopilot_release_attempts.write().await;
+            let entry = attempts.entry(hash).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+        let exponent = attempt.saturating_sub(1).min(6);
+        let delay_seconds = AUTOPILOT_QUEUE_RELEASE_RETRY_DELAY
+            .as_secs()
+            .saturating_mul(1u64 << exponent)
+            .min(3600);
         self.engine_retry_after
             .write()
             .await
-            .insert(hash, Instant::now() + AUTOPILOT_QUEUE_RELEASE_RETRY_DELAY);
+            .insert(hash, Instant::now() + Duration::from_secs(delay_seconds));
         self.schedule_reconcile_queue("autopilot_queue_release")
             .await;
         true

@@ -2,9 +2,10 @@
 
 ## Supported Versions
 
-Security fixes are applied to the latest `1.2.x` release line and the `main`
-branch. Older minor release lines should be upgraded before reporting an issue
-that is already fixed in the current release.
+Security fixes are applied to the latest `3.x` release line and the `main`
+branch. Older major or minor release lines should be upgraded before reporting
+an issue that is already fixed in the current release. The current supported
+line is identified by the newest published GitHub release and tag.
 
 ## Reporting a Vulnerability
 

@@ -130,6 +130,9 @@ pub struct UtpConnection {
     in_flight: Vec<InFlight>,
     /// Highest sequence number that has been transmitted at least once.
     seq_max_sent: u16,
+    /// Highest cumulative ACK observed from the peer. Duplicate/retransmitted
+    /// ACK numbers must not grow the congestion window.
+    highest_ack: u16,
     /// LEDBAT congestion controller.
     cwnd: Ledbat,
     /// Whether the peer has sent FIN (their send side is done).
@@ -241,6 +244,7 @@ impl UtpConnection {
             send_buf: VecDeque::new(),
             in_flight: Vec::new(),
             seq_max_sent: seq,
+            highest_ack: 0,
             cwnd: Ledbat::new(),
             peer_fin: false,
             local_fin_sent: false,
@@ -302,6 +306,7 @@ impl UtpConnection {
             send_buf: VecDeque::new(),
             in_flight: Vec::new(),
             seq_max_sent: seq,
+            highest_ack: 0,
             cwnd: Ledbat::new(),
             peer_fin: false,
             local_fin_sent: false,
@@ -489,13 +494,13 @@ impl UtpConnection {
                 // Update ack of previously-sent data.
                 self.ack_in_flight(header.ack_number, sack);
                 let outcome = self.handle_data(header.seq_number, payload);
-                self.cwnd.on_ack(header.ack_number);
+                self.note_ack(header.ack_number);
                 Ok(outcome)
             }
             UtpType::State => {
                 // Pure ACK: advance in-flight bookkeeping with any SACK.
                 self.ack_in_flight(header.ack_number, sack);
-                self.cwnd.on_ack(header.ack_number);
+                self.note_ack(header.ack_number);
                 Ok(RecvOutcome::Delivered)
             }
             UtpType::Fin => {
@@ -658,6 +663,13 @@ impl UtpConnection {
 
     /// Send a STATE (pure ACK) reflecting the current ack number, if one is
     /// due (coalesced to avoid ACK implosion) or as a keepalive.
+    fn note_ack(&mut self, ack: u16) {
+        if ack_advanced(self.highest_ack, ack) {
+            self.highest_ack = ack;
+            self.cwnd.on_ack(ack);
+        }
+    }
+
     async fn maybe_send_ack(&mut self) -> Result<()> {
         let now = Instant::now();
         // Send an ACK if we have un-acked received data or it's been a while.
@@ -755,6 +767,11 @@ fn seq_is_ahead(sequence: u16, reference: u16) -> bool {
 }
 
 /// Wrapping comparison: is `s` at or before `ack` in u16 sequence space?
+fn ack_advanced(highest_ack: u16, ack: u16) -> bool {
+    let advance = ack.wrapping_sub(highest_ack);
+    advance != 0 && advance < 0x8000
+}
+
 fn seq_at_or_before(s: u16, ack: u16) -> bool {
     ack.wrapping_sub(s) < 0x8000 || s == ack
 }
@@ -786,6 +803,16 @@ mod tests {
         assert!(seq_at_or_before(4, 5));
         assert!(seq_at_or_before(u16::MAX, 1));
         assert!(!seq_at_or_before(6, 5));
+    }
+
+    #[test]
+    fn duplicate_and_stale_acks_do_not_advance() {
+        assert!(ack_advanced(0, 1));
+        assert!(ack_advanced(1, 2));
+        assert!(!ack_advanced(2, 2));
+        assert!(!ack_advanced(2, 1));
+        assert!(ack_advanced(u16::MAX, 0));
+        assert!(!ack_advanced(0, u16::MAX));
     }
 
     #[test]
@@ -983,5 +1010,71 @@ mod contained_tests {
             .await
             .expect("server task panic")
             .expect("server");
+    }
+
+    /// A sink server that deliberately delays reading so the client's bounded
+    /// send buffer and producer queue must hold the stream without dropping it.
+    async fn delayed_sink_server(
+        binder: Arc<dyn crate::net::NetworkBinder>,
+        expected_bytes: usize,
+    ) -> Result<(SocketAddr, tokio::task::JoinHandle<Result<usize>>)> {
+        let sock = binder.udp_socket().await?;
+        let sock: std::sync::Arc<dyn crate::net::ContainedUdpSocket> = sock.into();
+        let local = sock.local_addr()?;
+        let handle = tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            let (from, n) = sock.recv_from(&mut buf).await?;
+            let (syn, _payload) = UtpHeader::decode(&buf[..n])?;
+            if syn.typ != UtpType::Syn {
+                return Err(CoreError::Internal("sink server: expected SYN".into()));
+            }
+            let mut conn = UtpConnection::accept_from_syn(sock.clone(), from, &syn).await?;
+            // Let the sender fill its connection buffer and producer queue.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let mut received = 0usize;
+            let mut tmp = vec![0u8; 16 * 1024];
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while received < expected_bytes && Instant::now() < deadline {
+                let _ = conn.drive(Duration::from_millis(0)).await?;
+                loop {
+                    let n = conn.read(&mut tmp).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    received += n;
+                }
+            }
+            Ok(received)
+        });
+        Ok((local, handle))
+    }
+
+    /// Regression: a slow peer must not cause `UtpStream::poll_write` to report
+    /// success for bytes the driver later drops. The writer blocks on the
+    /// bounded queue and every byte still arrives in order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn utp_stream_applies_backpressure_without_dropping_bytes() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let binder: Arc<dyn crate::net::NetworkBinder> = Arc::new(LoopbackBinder);
+        let payload = vec![0x5au8; 6 * 1024 * 1024];
+        let (server_addr, server_task) = delayed_sink_server(binder.clone(), payload.len())
+            .await
+            .expect("sink server start");
+
+        let mut stream = UtpStream::connect(binder.as_ref(), server_addr)
+            .await
+            .expect("uTP connect");
+        tokio::time::timeout(Duration::from_secs(60), stream.write_all(&payload))
+            .await
+            .expect("uTP write stalled under backpressure")
+            .expect("uTP write failed");
+        let received = tokio::time::timeout(Duration::from_secs(40), server_task)
+            .await
+            .expect("sink server stalled")
+            .expect("server task panic")
+            .expect("server");
+        drop(stream);
+        assert_eq!(received, payload.len());
     }
 }

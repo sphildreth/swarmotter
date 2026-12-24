@@ -185,6 +185,11 @@ fn meta_full_fingerprint(t: &Torrent) -> u64 {
 /// immutable metadata, which is covered by the memoized metadata
 /// fingerprint. A reconciliation tick must not rewrite records whose durable
 /// content did not change (ADR-0073).
+///
+/// Volatile live telemetry (`rate_down`, `rate_up`, `active_peer_workers`,
+/// `known_peers`, and `health`) is intentionally excluded so periodic engine
+/// progress ticks on large libraries do not trigger continuous SQLite rewrites;
+/// durable state transitions, errors, and verified progress remain tracked.
 fn torrent_durable_fingerprint(t: &Torrent, meta_structural: u64, meta_full: u64) -> u64 {
     let mut hash = FnvHasher::default();
     hash.update(&meta_structural.to_le_bytes());
@@ -197,10 +202,6 @@ fn torrent_durable_fingerprint(t: &Torrent, meta_structural: u64, meta_full: u64
     hash.update(t.progress.bitfield().as_bytes());
     hash.update(&t.downloaded.to_le_bytes());
     hash.update(&t.uploaded.to_le_bytes());
-    hash.update(&t.rate_down.to_le_bytes());
-    hash.update(&t.rate_up.to_le_bytes());
-    hash.update(&(t.active_peer_workers as u64).to_le_bytes());
-    hash.update(&(t.known_peers as u64).to_le_bytes());
     if let Some(ratio) = t.seeding.ratio_limit {
         hash.update(&[1]);
         hash.update(&ratio.to_bits().to_le_bytes());
@@ -252,19 +253,6 @@ fn torrent_durable_fingerprint(t: &Torrent, meta_structural: u64, meta_full: u64
         hash.update(&[u8::from(*wanted)]);
     }
     hash.update_optional_field(t.error.as_deref().map(str::as_bytes));
-    hash.update(&[t.health.score, t.health.bars]);
-    hash.update_field(format!("{:?}", t.health.label).as_bytes());
-    hash.update(&[
-        t.health.availability_score,
-        t.health.throughput_score,
-        t.health.peer_score,
-        t.health.stability_score,
-        t.health.discovery_score,
-    ]);
-    hash.update_len(t.health.reasons.len());
-    for reason in &t.health.reasons {
-        hash.update_field(reason.as_bytes());
-    }
     hash.update(&t.download_limit.to_le_bytes());
     hash.update(&t.upload_limit.to_le_bytes());
     hash.update(&[u8::from(t.needs_metadata)]);
@@ -348,6 +336,7 @@ fn queue_fingerprint(queue: &QueueState<TorrentKey>) -> u64 {
 
 impl DaemonRuntime {
     pub async fn restore_persisted_state(&self) -> Result<usize> {
+        self.set_restore_phase(crate::daemon::reliability::RESTORE_PHASE_LOADING);
         let Some(path) = self.state_path.clone() else {
             return Ok(0);
         };
@@ -358,6 +347,7 @@ impl DaemonRuntime {
             return Ok(0);
         };
         self.restore_heartbeat();
+        self.set_restore_phase(crate::daemon::reliability::RESTORE_PHASE_RESTORING);
         let traffic_allowed = self.network_health.read().await.traffic_allowed;
         let restore_config = self.config.read().await.clone();
         let mut restored = TorrentRegistry::default();
@@ -542,7 +532,28 @@ impl DaemonRuntime {
         }
 
         let config = self.config.read().await.clone();
-        validate_restored_storage_ownership(restored.torrents.values(), &config)?;
+        let ownership_config = config.clone();
+        let ownership_torrents = restored.torrents.values().cloned().collect::<Vec<_>>();
+        self.reliability.restore_total.store(
+            ownership_torrents.len(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.reliability
+            .restore_checked
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.set_restore_phase(crate::daemon::reliability::RESTORE_PHASE_OWNERSHIP);
+        let checked = self.reliability.restore_checked.clone();
+        tokio::task::spawn_blocking(move || {
+            validate_restored_storage_ownership_with_progress(
+                ownership_torrents.iter(),
+                &ownership_config,
+                |count| checked.store(count, std::sync::atomic::Ordering::Relaxed),
+            )
+        })
+        .await
+        .map_err(|error| {
+            CoreError::Storage(format!("storage ownership validation task: {error}"))
+        })??;
 
         let known = restored.torrents.keys().copied().collect::<HashSet<_>>();
         let stale_queue_entries = stored
@@ -583,12 +594,14 @@ impl DaemonRuntime {
         *self.registry.lock().await = restored;
         *self.queue.lock().await = stored.queue;
         self.restore_heartbeat();
+        self.set_restore_phase(crate::daemon::reliability::RESTORE_PHASE_VERIFYING);
         self.verify_restored_completed_torrents().await?;
         self.restore_heartbeat();
         self.reconcile_queue().await;
         self.restore_heartbeat();
         self.reconcile_seeders().await;
         self.restore_heartbeat();
+        self.set_restore_phase(crate::daemon::reliability::RESTORE_PHASE_STARTING);
         self.persist_state().await?;
         tracing::info!(count, path = %self.state_path.as_ref().unwrap().display(), "restored daemon state");
         Ok(count)
@@ -749,6 +762,15 @@ impl DaemonRuntime {
         let Some(path) = self.state_path.clone() else {
             return Ok(());
         };
+        #[cfg(test)]
+        if self
+            .fail_next_state_persist
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(CoreError::Storage(
+                "injected daemon state persistence failure".into(),
+            ));
+        }
         let mut timer = crate::persistence_metrics::SaveTimer::new();
         let _write_guard = self.state_write_lock.lock().await;
         timer.locked();
@@ -1449,12 +1471,14 @@ impl DaemonRuntime {
             let mut last_actions = self.autopilot_last_action.write().await;
             let mut limiters = self.torrent_limiters.write().await;
             let mut peer_permit_pools = self.torrent_peer_permit_pools.write().await;
+            let mut retry_attempts = self.engine_retry_attempts.write().await;
             for (hash, _) in &targets {
                 rate_samples.remove(hash);
                 decisions.remove(hash);
                 last_actions.remove(hash);
                 limiters.remove(hash);
                 peer_permit_pools.remove(hash);
+                retry_attempts.remove(hash);
             }
         }
         drop(ownership);
@@ -1780,6 +1804,16 @@ impl DaemonRuntime {
     pub(super) fn inject_add_mutation_persistence_failure(&self) {
         self.add_mutation_fail_persistence
             .store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn inject_next_state_persistence_failure(&self) {
+        self.fail_next_state_persist.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn inject_trash_rollback_conflict(&self) {
+        self.trash_rollback_conflict.store(true, Ordering::Release);
     }
 
     pub(super) fn add_mutation_persistence_failure_injected(&self) -> bool {

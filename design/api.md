@@ -93,7 +93,12 @@ ADR-0009 and ADR-0010.
   label and profile-assignment transactions. qBittorrent lifecycle, location, file, tracker, and
   property endpoints plus Transmission's optional `profile` add/set field are
   translations over the same `DaemonOps` behavior; neither surface maintains
-  a second torrent store or routing path (ADR-0061).
+  a second torrent store or routing path (ADR-0061). Transmission storage
+  directories are server-configured by default: `torrent-add` and
+  `session-set` ignore directory fields and `torrent-set` /
+  `torrent-set-location` ignore location fields unless
+  `compatibility.transmission.allow_download_dir_override` is enabled
+  (ADR-0095).
 - Native and compatibility selectors accept only canonical 40-character v1 or
   hybrid-primary locators and 64-character pure-v2 locators. A hybrid's full
   v2 locator resolves to its canonical v1 record. The 20-byte peer/tracker/DHT
@@ -123,6 +128,14 @@ ADR-0009 and ADR-0010.
   Auth-disabled mode and missing/invalid/duplicate credentials return 403 before
   extraction or mutation. A token never exempts an HTTP(S) Origin from the
   same-origin rule.
+- When authentication is disabled, Origin/Host equality is not sufficient:
+  loopback Host names, IP literals, and `api.trusted_hosts` entries are the only
+  accepted Hosts. This blocks DNS-rebinding pages while preserving trusted-LAN
+  and reverse-proxy deployments. The rule is evaluated before extraction or any
+  daemon call.
+- Native JSON/query extractor failures are translated into the standard
+  envelope with code `invalid_request` and status 400/413/415/422; compatibility
+  surfaces retain their documented error bodies.
 - Authentication policy is shared: when API auth is enabled, compatibility
   adapters must map their auth mechanism back to `api.auth_token`, including
   `/api/v2` Bearer and SID-cookie flows.
@@ -492,4 +505,9 @@ contains no torrent data. VPN unavailability alone does not fail liveness.
 WebSocket subscriptions close when daemon shutdown begins. Authenticated doctor
 checks include logging delivery counters and persistence performance counters.
 
-During startup the listener serves liveness and aggregate restoration progress. Normal routes become available after durable state restoration (ADR-0080).
+During startup the listener serves liveness and aggregate restoration progress.
+`GET /` and `/index.html` serve a self-contained progress page; every other
+non-liveness path keeps the JSON 503 envelope with `Retry-After: 2`.
+`GET /restore-progress` returns `status`, `phase` (`loading`, `restoring`,
+`ownership`, `verifying`, `starting`, `ready`), and available counts. Normal
+routes become available after durable state restoration (ADR-0080, ADR-0094).

@@ -817,6 +817,7 @@ fn operation(route: &RouteDoc, method: &str) -> Value {
             "parity_limits": [
                 "Methods not listed in x-swarmotter-supported-rpc-methods return JSON-RPC method-not-found.",
                 "Unsupported request fields are ignored or rejected according to the adapter contract; they do not imply full Transmission parity.",
+                "Server-configured storage directories are authoritative by default; client directory fields are ignored unless compatibility.transmission.allow_download_dir_override is true.",
                 "Session negotiation uses X-Transmission-Session-Id and the configured compatibility adapter."
             ]
         });
@@ -933,6 +934,11 @@ fn parameters(path: &str) -> Value {
     if path == "/api/v1/torrents/query" {
         query("q", "Free-text search", json!({"type":"string"}));
         query(
+            "name",
+            "Case-insensitive name filter",
+            json!({"type":"string"}),
+        );
+        query(
             "state",
             "Comma-separated state filter",
             json!({"type":"string"}),
@@ -960,9 +966,27 @@ fn parameters(path: &str) -> Value {
         );
         query(
             "per_page",
-            "Page size (server maximum 500)",
-            json!({"type":"integer","minimum":1,"maximum":500}),
+            "Page size (server maximum 500; 0 returns counts only)",
+            json!({"type":"integer","minimum":0,"maximum":500}),
         );
+        for (name, description) in [
+            ("min_size", "Minimum payload bytes"),
+            ("max_size", "Maximum payload bytes"),
+            ("min_peers", "Minimum active peer count"),
+            ("max_peers", "Maximum active peer count"),
+            ("min_down_rate", "Minimum download rate bytes/sec"),
+            ("min_up_rate", "Minimum upload rate bytes/sec"),
+        ] {
+            query(name, description, json!({"type":"integer","minimum":0}));
+        }
+        for (name, description) in [
+            ("min_progress", "Minimum completion percent"),
+            ("max_progress", "Maximum completion percent"),
+            ("min_ratio", "Minimum ratio"),
+            ("max_ratio", "Maximum ratio"),
+        ] {
+            query(name, description, json!({"type":"number"}));
+        }
         query("group_by", "Optional grouping", json!({"type":"string"}));
     }
     if path == "/api/v1/torrents/{hash}/magnet" {
@@ -1052,7 +1076,7 @@ fn request_body(path: &str, method: &str) -> Option<Value> {
         ("/api/v1/torrents/bulk", "POST") => json_body(
             "BulkAddRequest",
             json!({
-                "torrents": [{ "magnet": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567" }],
+                "magnets": ["magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"],
                 "paused": true
             }),
         ),
@@ -1573,7 +1597,9 @@ fn components() -> Value {
                     "result": {},
                     "arguments": { "type": "object", "additionalProperties": true },
                     "tag": { "type": ["integer", "null"] },
-                    "error": { "type": "object", "additionalProperties": true }
+                    "error": { "type": "object", "additionalProperties": true },
+                    "jsonrpc": { "type": "string" },
+                    "id": {}
                 },
                 "additionalProperties": false
             },

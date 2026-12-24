@@ -111,7 +111,8 @@ impl SharedPeerWorkerLimit {
 
 const PEER_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const NORMAL_PEER_SESSION_DEADLINE: Duration = Duration::from_secs(180);
-const DHT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+const DHT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(12);
+const DHT_DISCOVERY_SAFETY_TIMEOUT: Duration = Duration::from_secs(15);
 const DHT_DISCOVERY_ROUNDS: usize = 6;
 const TRACKER_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(8);
 const MAGNET_METADATA_RETRY_PAUSE: Duration = Duration::from_secs(2);
@@ -1043,6 +1044,7 @@ const NORMAL_REQUEST_TARGET_BUFFER_SECS: u64 = 10;
 const NORMAL_PEER_PIECE_WINDOW: usize = 32;
 const PEER_IDLE_BACKOFF: Duration = Duration::from_secs(20);
 const PEER_FAILURE_BACKOFF: Duration = Duration::from_secs(120);
+const PEER_FAILURE_MAX_BACKOFF: Duration = Duration::from_secs(900);
 
 mod discovery;
 mod download;

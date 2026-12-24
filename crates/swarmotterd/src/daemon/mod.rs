@@ -110,10 +110,13 @@ const AUTOPILOT_INTERVAL: Duration = Duration::from_secs(10);
 const AUTOPILOT_ACTION_COOLDOWN: Duration = Duration::from_secs(60);
 const AUTOPILOT_QUEUE_RELEASE_RETRY_DELAY: Duration = Duration::from_secs(60);
 const ENGINE_INCOMPLETE_RETRY_DELAY: Duration = Duration::from_secs(60);
+const MAX_ENGINE_RETRY_DELAY: Duration = Duration::from_secs(900);
 const AUTOPILOT_STATE_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 const MAGNET_METADATA_NO_PEERS_RETRY_DELAY: Duration = Duration::from_secs(60);
 const MAGNET_METADATA_NO_PEERS_RETRY_MESSAGE: &str =
     "magnet metadata fetch: no peers discovered; will retry";
+const MAGNET_METADATA_CANDIDATES_FAILED_RETRY_MESSAGE: &str =
+    "magnet metadata fetch: discovered peers did not supply metadata; will retry";
 const DAEMON_WRITABLE_HANDLE_BUDGET: usize = 256;
 const STALE_ACTIVE_RECOVERY_MESSAGE: &str =
     "active torrent had no running engine; queued for lifecycle recovery";
@@ -339,6 +342,13 @@ pub struct DaemonRuntime {
     /// Deterministic shared-add persistence failure injection.
     #[cfg(test)]
     add_mutation_fail_persistence: Arc<AtomicBool>,
+    /// Deterministic one-shot state-save failure injection used by
+    /// transactional rollback tests (for example trash and reset).
+    #[cfg(test)]
+    fail_next_state_persist: Arc<AtomicBool>,
+    /// Deterministic rollback conflict for trash retention tests.
+    #[cfg(test)]
+    trash_rollback_conflict: Arc<AtomicBool>,
     /// Deterministic pause between bounded watch read and metadata recheck.
     #[cfg(test)]
     watch_after_read_pause: AsyncTestPause,
@@ -365,8 +375,10 @@ pub struct DaemonRuntime {
         Arc<RwLock<HashMap<TorrentKey, Arc<swarmotter_core::bandwidth::RateLimiter>>>>,
     rate_samples: Arc<RwLock<HashMap<TorrentKey, RateSample>>>,
     engine_retry_after: Arc<RwLock<HashMap<TorrentKey, Instant>>>,
+    engine_retry_attempts: Arc<RwLock<HashMap<TorrentKey, u32>>>,
     autopilot_decisions: Arc<RwLock<HashMap<TorrentKey, AutopilotDecision>>>,
     autopilot_last_action: Arc<RwLock<HashMap<TorrentKey, Instant>>>,
+    autopilot_release_attempts: Arc<RwLock<HashMap<TorrentKey, u32>>>,
     // When holding both guards, acquire registry before queue (ADR-0077).
     queue: Arc<Mutex<QueueState<TorrentKey>>>,
     dht_runner: Arc<Mutex<Option<Arc<crate::dht::DhtRunner>>>>,

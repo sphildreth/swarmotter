@@ -204,6 +204,33 @@ pub fn redact_tracker_url(raw: &str) -> String {
     url.to_string()
 }
 
+/// Redact every tracker/webseed URL embedded in free-form diagnostic text.
+pub fn redact_tracker_urls_in_text(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("http://").or_else(|| rest.find("https://")) {
+        output.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+        let (url, suffix) = tail.split_at(end);
+        let mut trimmed = url;
+        let mut punctuation = String::new();
+        while let Some(last) = trimmed.chars().last() {
+            if matches!(last, ')' | ']' | '}' | ',' | '.' | ';' | ':') {
+                punctuation.insert(0, last);
+                trimmed = &trimmed[..trimmed.len() - last.len_utf8()];
+            } else {
+                break;
+            }
+        }
+        output.push_str(&redact_tracker_url(trimmed));
+        output.push_str(&punctuation);
+        rest = suffix;
+    }
+    output.push_str(rest);
+    output
+}
+
 /// Build effective BEP 12 tracker tiers. `announce-list` takes precedence over
 /// the legacy single `announce` URL when it is present.
 pub fn build_tiers(
